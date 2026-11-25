@@ -1,42 +1,16 @@
 #!/usr/bin/env python3
-"""ExploreMag ground-magnetic-field exploration and pulsation-analysis GUI.
+"""ExploreMag: independent magnetic-data and interface application.
 
-ExploreMag combines the data access and plotting services in ``mag_viewer.py``,
-the multi-network GMAG downloader in ``gmag_download_and_clean.py``, and the
-Pi2 polarization engine in ``mag_analyzer.py`` into one desktop application.
+The private classes below own the application implementation in this file.
+Their order preserves cooperative super() calls and deliberate calls to a
+specific implementation (notably solar controls, cursors, and ULF analyses).
+All application code is local; only the current non-versioned viewer,
+analyzer, and downloader are shared. No historical application is loaded.
 
-Current capabilities
---------------------
-1. Download SuperMAG 1-minute data or GMAG data at 1 second, 2 Hz, 10 seconds,
-   or each station's native cadence for a selected UTC interval and region.
-2. Import custom SuperMAG NetCDF products, detect and align their cadence, fill
-   interior gaps shorter than five seconds, convert them to ExploreMag NetCDF,
-   save them as ``<source>_converted_for_exploremag.nc``, and open the result.
-3. Open existing ExploreMag, SuperMAG, and GMAG files; select stations from
-   synchronized lists, the station map, or entered latitude/longitude bounds.
-4. Plot single-station components, automatic or manual multi-station stacks,
-   cadence-aware dB/dt, dBh, scalar maps, vector maps, and map sequences.
-5. Download, save, reopen, and visualize global, sunlit/dark-sector, and
-   regional SuperMAG indices, including regional time-versus-MLT views.
-6. Perform wavelet, Pi-band, Pc-band, and Pi2 polarization analyses with
-   editable time intervals, data export, interactive cursors, and PNG output.
-7. Map total horizontal ULF power using the cadence-resolvable portion of the
-   requested band, report the effective band, and create selectable stacked
-   station power plots with editable time and y-axis ranges.
-8. Display Pi2 polarization ellipses and diagnostics with explicit coordinate
-   conventions, normalized map symbols, and safeguards for ambiguous azimuth
-   or rotation estimates.
-
-Run
----
-    python ExploreMag.py
-    python ExploreMag.py existing_magnetic_file.nc
-
-Keep ``ExploreMag.py``, ``mag_viewer.py``, ``mag_analyzer.py``, and
-``gmag_download_and_clean.py`` together. High-resolution THEMIS-hosted IMAGE
-data are preferred; the dedicated GMAG IMAGE loader is used as a fallback.
-Cadence suitability, coverage, cleaning, and baseline requirements remain
-enforced by the selected download mode.
+Cache schemas and application controls are retained from v17. Magnetic-data
+output preserves preprocessed values; the GMAG worker also enforces spike
+duration in physical time. The subprocess reloads this file to use these local
+compatibility hooks in a standalone deployment.
 """
 from __future__ import annotations
 
@@ -54,8 +28,10 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import urllib.parse
+import urllib.request
 from tkinter import simpledialog
 
 import numpy as np
@@ -65,6 +41,78 @@ from matplotlib.figure import Figure
 from matplotlib.colors import LogNorm
 from matplotlib import dates as mdates
 from matplotlib.lines import Line2D
+from matplotlib.ticker import AutoLocator, MaxNLocator
+from mpl_toolkits.axes_grid1.inset_locator import inset_axes
+
+
+class _UTCMinuteLocator(mdates.DateLocator):
+    """Anchor uncommon minute intervals to the absolute UTC epoch grid."""
+
+    def __init__(self, minutes: int) -> None:
+        super().__init__(tz=timezone.utc)
+        self.minutes = int(minutes)
+
+    def tick_values(self, vmin, vmax):
+        left = mdates.date2num(vmin) if isinstance(vmin, datetime) else float(vmin)
+        right = mdates.date2num(vmax) if isinstance(vmax, datetime) else float(vmax)
+        low, high = sorted((left, right))
+        first = int(np.ceil((low * 1440.0 - 1e-8) / self.minutes))
+        last = int(np.floor((high * 1440.0 + 1e-8) / self.minutes))
+        if last < first:
+            return np.asarray([], dtype=float)
+        if last - first > 10000:
+            return np.asarray([], dtype=float)
+        return self.raise_if_exceeds(
+            np.arange(first, last + 1, dtype=float) * self.minutes / 1440.0
+        )
+
+    def __call__(self):
+        left, right = self.axis.get_view_interval()
+        return self.tick_values(left, right)
+
+
+_APPLICATION_ROOT = Path(__file__).resolve().parent
+if str(_APPLICATION_ROOT) not in sys.path:
+    sys.path.insert(0, str(_APPLICATION_ROOT))
+
+
+def _bounded_themis_download(url: str, out: Optional[str] = None, bar=None) -> str:
+    """Download a THEMIS file with bounded waits and an atomic final write."""
+    del bar
+    filename = Path(urllib.parse.unquote(urllib.parse.urlsplit(url).path)).name
+    if not filename:
+        raise ValueError("THEMIS download URL has no filename")
+    output = Path(out) / filename if out and Path(out).is_dir() else Path(out or filename)
+    if output.exists():
+        return str(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    started = time.monotonic()
+    print(f"[Combined] THEMIS request starting: {filename}", flush=True)
+    try:
+        with urllib.request.urlopen(url, timeout=30) as response:
+            with tempfile.NamedTemporaryFile(
+                prefix=f".{filename}.", suffix=".part", dir=output.parent,
+                delete=False,
+            ) as handle:
+                temporary = Path(handle.name)
+                read_chunk = getattr(response, "read1", response.read)
+                while True:
+                    if time.monotonic() - started > 180:
+                        raise TimeoutError(f"THEMIS download exceeded 180 seconds: {filename}")
+                    chunk = read_chunk(1024 * 1024)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+        temporary.replace(output)
+        print(f"[Combined] THEMIS request completed: {filename}", flush=True)
+        return str(output)
+    except Exception as exc:
+        print(f"[Combined] THEMIS request failed: {filename}: {exc}", flush=True)
+        raise
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 try:
     import ppigrf
@@ -78,6 +126,11 @@ except ImportError:  # handled with a clear GUI error when an analysis is reques
     scipy_signal = None
     scipy_chi2 = None
 
+try:
+    from scipy.interpolate import Rbf as scipy_Rbf
+except ImportError:
+    scipy_Rbf = None
+
 import mag_viewer as viewer
 import gmag_download_and_clean as gmag_downloader
 from mag_analyzer import (
@@ -85,6 +138,42 @@ from mag_analyzer import (
     create_polarization_figure,
     run_pi2_analysis,
 )
+
+
+def horizontal_vector_rate(
+    components: np.ndarray,
+    times: np.ndarray,
+    seconds_per_unit: float = 60.0,
+    nominal_cadence_seconds: float = np.nan,
+) -> np.ndarray:
+    """Consecutive horizontal-vector change R, without crossing data gaps."""
+    values = viewer.mask_bad_magnetometer_values(components)
+    if values.ndim != 2 or values.shape[1] < 2 or len(values) != len(times):
+        raise ValueError("R requires one N/E vector and timestamp per sample")
+    result = np.full(len(values), np.nan, dtype=float)
+    if len(values) < 2:
+        return result
+    seconds = np.asarray(
+        [viewer.datetime_to_unix_seconds(value) for value in times], dtype=float
+    )
+    steps = np.diff(seconds)
+    positive = steps[np.isfinite(steps) & (steps > 0)]
+    cadence = float(nominal_cadence_seconds)
+    if not np.isfinite(cadence) or cadence <= 0:
+        cadence = float(np.median(positive)) if positive.size else np.nan
+    valid = (
+        np.isfinite(values[:-1, :2]).all(axis=1)
+        & np.isfinite(values[1:, :2]).all(axis=1)
+        & np.isfinite(steps)
+        & (steps > 0)
+    )
+    if np.isfinite(cadence):
+        valid &= steps <= 1.5 * cadence
+    change = np.diff(values[:, :2], axis=0)
+    result[1:][valid] = np.hypot(change[valid, 0], change[valid, 1]) * (
+        float(seconds_per_unit) / steps[valid]
+    )
+    return result
 
 def _gmag_station_directory_candidates(utils_module) -> list[Path]:
     """Return candidate directories containing GMAG's non-Python metadata."""
@@ -561,8 +650,43 @@ def _install_gmag_runtime_compatibility() -> None:
     _install_gmag_downloader_compatibility(gmag_downloader)
 
 
-class ExploreMagAnalyzer(viewer.SuperMAGDownloadViewer):
-    """v27 viewer with multi-selection and interactive pulsation analyses."""
+from contextlib import contextmanager
+import tempfile
+from matplotlib.figure import Figure as MatplotlibFigure
+from matplotlib.path import Path as MatplotlibPath
+from matplotlib.text import Annotation
+
+try:
+    import aacgmv2
+except ImportError:  # geographic fallback remains available
+    aacgmv2 = None
+
+
+class _GroundAnalysis(viewer.SuperMAGDownloadViewer):
+    """Ground data, GMAG compatibility, station maps, and pulsation analyses."""
+
+    @staticmethod
+    def _mask_supermag_source_values(
+        all_data: dict[str, dict[str, np.ndarray]],
+    ) -> dict[str, dict[str, np.ndarray]]:
+        """Apply source fill-value QC once, before any NetCDF write."""
+        return {
+            code: {
+                **record,
+                "nez": viewer.mask_bad_magnetometer_values(record["nez"]),
+                "geo": viewer.mask_bad_magnetometer_values(record["geo"]),
+            }
+            for code, record in all_data.items()
+        }
+
+    def _save_downloaded_data(self, all_data, *args, **kwargs) -> None:
+        """Save SuperMAG downloads without cadence-dependent output despiking."""
+        viewer.save_to_netcdf(
+            self._mask_supermag_source_values(all_data),
+            *args,
+            clean_vectors=False,
+            **kwargs,
+        )
 
     SUPERMAG_INDEX_KEYS = (
         "sme", "sml", "smu", "mlat", "mlt", "glat", "glon", "stid", "num",
@@ -678,6 +802,7 @@ class ExploreMagAnalyzer(viewer.SuperMAGDownloadViewer):
         self._create_plots_button = None
         self._halt_map_button = None
         self._map_generation_halted = False
+        self._pulsation_processing_stopped = False
         self._gmag_process: Optional[subprocess.Popen[str]] = None
         self._gmag_process_lock = threading.Lock()
         self._gmag_progress_current = 0
@@ -940,6 +1065,7 @@ class ExploreMagAnalyzer(viewer.SuperMAGDownloadViewer):
         self.map_vector_arrow_size_var = tk.StringVar(value="1")
         self.map_colormap_var = tk.StringVar(value="RdBu_r")
         self.download_source_var = tk.StringVar(value="supermag-1min")
+        self.gmag_cadence_var = tk.StringVar(value="2 Hz")
         self.pi2_band_min_var = tk.StringVar(value="40")
         self.pi2_band_max_var = tk.StringVar(value="150")
 
@@ -953,9 +1079,7 @@ class ExploreMagAnalyzer(viewer.SuperMAGDownloadViewer):
 
         # The station catalogue ships with exploremag and is always resolved
         # relative to this source file, independent of the launch directory.
-        metadata_path = Path(__file__).resolve().with_name(
-            "20250712-supermag-stations.txt"
-        )
+        metadata_path = _APPLICATION_ROOT / "20250712-supermag-stations.txt"
         self.metadata_file_var.set(str(metadata_path))
 
         # Remove the inherited metadata chooser and obsolete high-resolution
@@ -980,12 +1104,10 @@ class ExploreMagAnalyzer(viewer.SuperMAGDownloadViewer):
         source_frame = viewer.ttk.Frame(frame)
         source_frame.grid(row=0, column=2, columnspan=6, sticky="w", padx=(0, 8))
         for text, value in (
-            ("SuperMAG 1-minute", "supermag-1min"),
-            ("gmag 2 Hz", "gmag-2hz"),
-            ("gmag 1-second", "gmag-1s"),
-            ("gmag 10-second", "gmag-10s"),
-            ("gmag 1-minute", "gmag-1min"),
-            ("native cadence", "gmag-native"),
+            ("Native", "gmag-native"),
+            ("SuperMAG 1-min", "supermag-1min"),
+            ("Combined 1-min", "combined-1min"),
+            ("GMAG", "gmag"),
         ):
             viewer.ttk.Radiobutton(
                 source_frame,
@@ -993,6 +1115,15 @@ class ExploreMagAnalyzer(viewer.SuperMAGDownloadViewer):
                 value=value,
                 variable=self.download_source_var,
             ).pack(side=viewer.tk.LEFT, padx=(0, 10))
+        cadence_menu = viewer.ttk.Combobox(
+            source_frame, textvariable=self.gmag_cadence_var,
+            values=("2 Hz", "1-sec", "10-sec", "1-min"),
+            state="readonly", width=7,
+        )
+        cadence_menu.pack(side=viewer.tk.LEFT, padx=(0, 10))
+        cadence_menu.bind(
+            "<<ComboboxSelected>>", lambda _event: self.download_source_var.set("gmag")
+        )
         viewer.ttk.Button(
             source_frame,
             text="Custom SuperMAG",
@@ -1040,6 +1171,11 @@ class ExploreMagAnalyzer(viewer.SuperMAGDownloadViewer):
             text="Open SuperMAG indices",
             command=self.open_supermag_indices_file,
         ).grid(row=4, column=6, sticky="ew", pady=(5, 0))
+        viewer.ttk.Button(
+            frame,
+            text="Construct and plot manual index",
+            command=self.construct_and_plot_manual_index,
+        ).grid(row=4, column=7, sticky="ew", padx=(5, 0), pady=(5, 0))
 
     def start_download(self) -> None:
         """Dispatch the selected ground-magnetometer download source."""
@@ -1073,11 +1209,13 @@ class ExploreMagAnalyzer(viewer.SuperMAGDownloadViewer):
         self.download_button.configure(state=viewer.tk.DISABLED)
         self.stop_download_button.configure(state=viewer.tk.DISABLED)
         self.progress_var.set(10.0)
-        self.status_var.set("Converting and cleaning custom SuperMAG data…")
+        self.status_var.set("Converting custom SuperMAG data…")
 
         def worker() -> None:
             try:
-                viewer.convert_custom_supermag_netcdf(source, str(output_path))
+                viewer.convert_custom_supermag_netcdf(
+                    source, str(output_path), clean_vectors=False
+                )
                 loaded = viewer.load_netcdf_file(str(output_path))
                 self.root.after(0, lambda: self._gmag_download_finished(loaded, output_path, "custom"))
             except Exception as exc:
@@ -1118,6 +1256,12 @@ class ExploreMagAnalyzer(viewer.SuperMAGDownloadViewer):
             raise ValueError("Quiet interval end must be later than its start.")
         return quiet_start.isoformat(), quiet_end.isoformat()
 
+    def _selected_gmag_cadence(self) -> str:
+        return {
+            "2 Hz": "2hz", "1-sec": "1s",
+            "10-sec": "10s", "1-min": "1min",
+        }[self.gmag_cadence_var.get()]
+
     def _start_gmag_download(self, source: str) -> None:
         if self._download_thread is not None and self._download_thread.is_alive():
             viewer.messagebox.showinfo("Download", "A download is already running.")
@@ -1151,13 +1295,10 @@ class ExploreMagAnalyzer(viewer.SuperMAGDownloadViewer):
         ):
             return
 
-        cadence_mode = {
-            "gmag-1s": "1s",
-            "gmag-2hz": "2hz",
-            "gmag-10s": "10s",
-            "gmag-1min": "1min",
-            "gmag-native": "original",
-        }.get(source)
+        cadence_mode = (
+            self._selected_gmag_cadence() if source == "gmag"
+            else {"gmag-native": "original"}.get(source)
+        )
         if cadence_mode is None:
             viewer.messagebox.showerror("GMAG download settings", f"Unknown source mode: {source}")
             return
@@ -1205,6 +1346,7 @@ class ExploreMagAnalyzer(viewer.SuperMAGDownloadViewer):
         """Return child-process code that installs the analyzer compatibility hooks."""
         return r"""
 import importlib.util
+import os
 from pathlib import Path
 import sys
 
@@ -1218,6 +1360,11 @@ sys.modules[spec.name] = module
 spec.loader.exec_module(module)
 module._install_gmag_runtime_compatibility()
 module.gmag_downloader.load_station_catalogue = module._load_gmag_station_catalogue_compat
+module.gmag_downloader.STRICT_SPIKE_DURATION = True
+if os.environ.get("EXPLOREMAG_COMBINED_GMAG") == "1":
+    from gmag.arrays import themis
+    themis.wget.download = module._bounded_themis_download
+    print("[Combined] Bounded THEMIS file requests enabled (30 s read, 180 s file)", flush=True)
 raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
 """
 
@@ -1252,6 +1399,15 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
         """Stop either the inherited SuperMAG download or a GMAG subprocess."""
         with self._gmag_process_lock:
             gmag_process = self._gmag_process
+        context = getattr(self, "_combined_download_context", None)
+        if context is not None:
+            self._download_stop_event.set()
+            self.stop_download_button.configure(state=viewer.tk.DISABLED)
+            self.status_var.set("Stopping Combined download after the current request…")
+            if gmag_process is not None:
+                self._terminate_gmag_process(force=False)
+                self.root.after(1500, lambda: self._terminate_gmag_process(force=True))
+            return
         gmag_thread_running = (
             self._download_thread is not None and self._download_thread.is_alive()
         )
@@ -1309,6 +1465,10 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
             ]
             environment = os.environ.copy()
             environment["PYTHONUNBUFFERED"] = "1"
+            context = getattr(self, "_combined_download_context", None)
+            if context is not None and context.get("phase") == "gmag":
+                environment["EXPLOREMAG_COMBINED_GMAG"] = "1"
+                self._combined_log(context, "GMAG subprocess launch: " + " ".join(argv))
             process = subprocess.Popen(
                 command,
                 stdout=subprocess.PIPE,
@@ -1317,7 +1477,7 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
-                cwd=str(Path(__file__).resolve().parent),
+                cwd=str(_APPLICATION_ROOT),
                 env=environment,
                 start_new_session=(os.name != "nt"),
             )
@@ -1355,6 +1515,11 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
                             0,
                             lambda text=line: self._update_gmag_phase(text, 5.0),
                         )
+                    elif line.startswith("[Combined] THEMIS request"):
+                        self.root.after(
+                            0,
+                            lambda text=line: self._update_gmag_phase(text, 6.0),
+                        )
                     elif any(
                         token in line.lower()
                         for token in ("writing netcdf", "saved netcdf", "station report")
@@ -1367,6 +1532,8 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
                         self._terminate_gmag_process(force=False)
 
             return_code = process.wait()
+            if context is not None and context.get("phase") == "gmag":
+                self._combined_log(context, f"GMAG subprocess exited: {return_code}")
             if self._download_stop_event.is_set():
                 self.root.after(0, self._gmag_download_cancelled)
                 return
@@ -1391,9 +1558,7 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
             generated_report = output_path.with_name(
                 output_path.stem + "_station_report.csv"
             )
-            software_report = Path(__file__).resolve().with_name(
-                generated_report.name
-            )
+            software_report = _APPLICATION_ROOT / generated_report.name
             if (
                 generated_report.is_file()
                 and generated_report.resolve() != software_report.resolve()
@@ -1445,7 +1610,7 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
         self.stop_download_button.configure(state=viewer.tk.DISABLED)
         self.progress_var.set(100.0)
         self.set_loaded_data(loaded)
-        report_path = Path(__file__).resolve().with_name(
+        report_path = _APPLICATION_ROOT / (
             output_path.stem + "_station_report.csv"
         )
         if cadence_mode == "custom":
@@ -1682,6 +1847,10 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
                 if str(widget.cget("text")).strip() != "Create selected plot(s)":
                     continue
                 self._create_plots_button = widget
+                # Bind explicitly to the index-aware dispatcher.  Relying on
+                # the callback inherited when the button was constructed can
+                # route this added mode through the magnetometer-data guard.
+                widget.configure(command=self._dispatch_create_selected_plots)
                 button_row = int(widget.grid_info().get("row", 0))
                 widget.grid_configure(
                     row=button_row,
@@ -1740,19 +1909,6 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
         """Compatibility entry point for any callbacks retained by older GUIs."""
         self.create_selected_plots()
 
-    def create_selected_plots(self) -> None:
-        """Dispatch index plots before the parent checks magnetometer data.
-
-        ``SuperMAGDownloadViewer._build_left_panel`` binds its button to this
-        method through normal dynamic dispatch.  Keeping the dispatch here
-        makes the two data sources independent: an indices plot needs only the
-        indices cache, while all original modes continue through the parent.
-        """
-        if self.plot_mode_var.get().strip() == "sm_indices":
-            self.plot_supermag_indices()
-            return
-        super().create_selected_plots()
-
     @classmethod
     def _find_supermag_index_value(cls, value: Any, target: str) -> Any:
         if not isinstance(value, dict):
@@ -1781,7 +1937,7 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
         if isinstance(value, tuple):
             value = list(value)
         if isinstance(value, list):
-            return [ExploreMagAnalyzer._normalize_supermag_index_value(item) for item in value]
+            return [_GroundAnalysis._normalize_supermag_index_value(item) for item in value]
         if isinstance(value, (np.integer, np.floating)):
             return value.item()
         return value
@@ -1792,7 +1948,7 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
             return True
         if isinstance(value, (list, tuple, np.ndarray)):
             return len(value) == 0 or all(
-                ExploreMagAnalyzer._index_value_missing(item) for item in value
+                _GroundAnalysis._index_value_missing(item) for item in value
             )
         try:
             return bool(np.isnan(float(value)))
@@ -1983,7 +2139,7 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
     @staticmethod
     def _decode_netcdf_time_variable(time_variable) -> np.ndarray:
         """Decode the UNIX_TIME variable written by this application."""
-        raw = ExploreMagAnalyzer._netcdf_value_array(time_variable)
+        raw = _GroundAnalysis._netcdf_value_array(time_variable)
         raw = np.asarray(raw, dtype=float).reshape(-1)
         units = str(getattr(time_variable, "units", "")).lower()
 
@@ -2146,6 +2302,12 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
         self._last_supermag_indices = (start, end, times, index_data)
         self._supermag_indices_file = Path(path).expanduser()
         self.indices_output_file_var.set(str(self._supermag_indices_file))
+        # An opened indices product is independent of the magnetometer data
+        # cache.  Select its dedicated mode and use its own time coverage in
+        # the shared Plot start/end controls.
+        self.plot_mode_var.set("sm_indices")
+        self.map_start_entry_var.set(self._format_gui_time(start))
+        self.map_end_entry_var.set(self._format_gui_time(end))
         self.status_var.set(
             f"Opened {len(times)} SuperMAG-index samples: "
             f"{self._supermag_indices_file}"
@@ -2153,6 +2315,87 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
         viewer.messagebox.showinfo(
             "SuperMAG indices opened",
             f"Read {len(times)} samples from:\n\n{self._supermag_indices_file}",
+        )
+
+    def construct_and_plot_manual_index(self) -> None:
+        """Plot regional upper, lower, and range indices from station N data."""
+        if self.data is None:
+            viewer.messagebox.showinfo(
+                "Manual index", "Open or download a magnetic data file first."
+            )
+            return
+        lats = np.asarray(self.data.glat, dtype=float)
+        lons = np.asarray(viewer.normalize_longitude(self.data.glon), dtype=float)
+        finite = np.isfinite(lats) & np.isfinite(lons)
+        if not np.any(finite):
+            viewer.messagebox.showinfo(
+                "Manual index", "The data file contains no station coordinates."
+            )
+            return
+        try:
+            lat_lo, lat_hi = sorted((
+                float(self.stack_lat_min_var.get()), float(self.stack_lat_max_var.get())
+            ))
+            lon_west = float(viewer.normalize_longitude(float(self.stack_lon_west_var.get())))
+            lon_east = float(viewer.normalize_longitude(float(self.stack_lon_east_var.get())))
+            region = finite & (lats >= lat_lo) & (lats <= lat_hi)
+            if lon_west <= lon_east:
+                region &= (lons >= lon_west) & (lons <= lon_east)
+            else:
+                region &= (lons >= lon_west) | (lons <= lon_east)
+        except ValueError:
+            region = finite
+            lat_lo, lat_hi = float(np.nanmin(lats[finite])), float(np.nanmax(lats[finite]))
+            center, relative, _ = viewer.choose_longitude_window(lons[finite])
+            lon_west = float(viewer.normalize_longitude(center + np.nanmin(relative)))
+            lon_east = float(viewer.normalize_longitude(center + np.nanmax(relative)))
+        indices = np.flatnonzero(region)
+        if not len(indices):
+            viewer.messagebox.showinfo(
+                "Manual index", "No stations lie inside the selected plot region."
+            )
+            return
+        try:
+            start, end = self._plot_interval()
+        except ValueError as exc:
+            viewer.messagebox.showerror("Manual index", str(exc))
+            return
+        times = np.asarray(self.data.times)
+        time_mask = (times >= np.datetime64(start)) & (times <= np.datetime64(end))
+        if not np.any(time_mask):
+            viewer.messagebox.showinfo(
+                "Manual index", "No samples lie inside the selected time interval."
+            )
+            return
+        # The first component of the active geographic/geomagnetic coordinate set is N.
+        _coordinate, coordinate_data, _symbols, _labels = self._active_coordinate_data()
+        north = np.asarray(coordinate_data[indices][:, time_mask, 0], dtype=float)
+        north[~np.isfinite(north)] = np.nan
+        with np.errstate(all="ignore"):
+            mu = np.nanmax(north, axis=0)
+            ml = np.nanmin(north, axis=0)
+        me = mu - ml
+        plot_times = times[time_mask]
+        figure = Figure(figsize=(13, 6.5), dpi=100)
+        axis = figure.add_subplot(111)
+        axis.plot(plot_times, mu, label="MU = maximum N", linewidth=1.1)
+        axis.plot(plot_times, ml, label="ML = minimum N", linewidth=1.1)
+        axis.plot(plot_times, me, label="ME = MU − ML", linewidth=1.1)
+        axis.set_xlabel("UTC")
+        axis.set_ylabel("Manual index (nT)")
+        axis.grid(True, alpha=0.3)
+        self._configure_time_axis(axis)
+        axis.set_title(
+            f"{self._format_gui_time(start)} to {self._format_gui_time(end)} UTC"
+        )
+        self._shared_figure_legend(figure, [axis])
+        figure.tight_layout(rect=(0, 0, 1, 0.90))
+        self._new_figure_window(
+            "Manual regional index", figure, "manual_MU_ML_ME_index.png",
+            geometry="1350x760", cursor_axes=[axis],
+        )
+        self.status_var.set(
+            f"Constructed MU/ML/ME from {len(indices)} station(s) in the selected region."
         )
 
     @staticmethod
@@ -2622,7 +2865,10 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
             axis.set_title(title, fontsize=10)
             axis.grid(True, alpha=0.28)
             if plotted:
-                axis.legend(loc="upper right", ncol=min(3, plotted), fontsize=8)
+                axis.legend(
+                    loc="upper right", ncol=min(3, plotted),
+                    fontsize=axis.yaxis.label.get_size(),
+                )
             else:
                 axis.text(
                     0.5,
@@ -2650,7 +2896,7 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
                 axis.legend(
                     loc="upper right",
                     ncol=min(4, plotted),
-                    fontsize=8,
+                    fontsize=axis.yaxis.label.get_size(),
                 )
             else:
                 axis.text(
@@ -2666,7 +2912,9 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
         smr_values = self._numeric_index_series(index_data, "smr")
         if len(smr_values) == len(times) and np.any(np.isfinite(smr_values)):
             axes[5].plot(times, smr_values, linewidth=1.0, label="SMR")
-            axes[5].legend(loc="upper right", fontsize=8)
+            axes[5].legend(
+                loc="upper right", fontsize=axes[5].yaxis.label.get_size()
+            )
         else:
             axes[5].text(
                 0.5,
@@ -2703,6 +2951,14 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
             "supermag_indices.png",
             geometry="1450x950",
             cursor_axes=axes,
+            subplot_controls=list(zip(
+                (
+                    "Global indices", "Sunlit-sector indices",
+                    "Dark-sector indices", "SMU_R by MLT",
+                    "SML_R by MLT", "SMR",
+                ),
+                axes,
+            )),
         )
 
         regional_figure = self._supermag_r_image_figure(
@@ -2777,8 +3033,23 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
             ),
         ).grid(row=1, column=3, sticky="ew", padx=(4, 0), pady=(6, 0))
 
+        viewer.ttk.Label(
+            frame,
+            text="Multi-station spatial analysis:",
+        ).grid(row=2, column=0, sticky="w", padx=(0, 8), pady=(6, 0))
+        viewer.ttk.Button(
+            frame,
+            text="Latitudinal cross-phase",
+            command=self.show_latitudinal_cross_phase,
+        ).grid(row=2, column=1, sticky="ew", padx=(0, 4), pady=(6, 0))
+        viewer.ttk.Button(
+            frame,
+            text="ULF onset contour map",
+            command=self.show_ulf_onset_contour_map,
+        ).grid(row=2, column=2, sticky="ew", padx=4, pady=(6, 0))
+
         selection_row = viewer.ttk.Frame(frame)
-        selection_row.grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        selection_row.grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
         viewer.ttk.Button(
             selection_row,
             text="Select all stations",
@@ -2794,18 +3065,24 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
             text="Clear station selection",
             command=self.clear_station_selection,
         ).pack(side=viewer.tk.LEFT, padx=(5, 0))
+        viewer.ttk.Button(
+            selection_row,
+            text="Stop processing",
+            command=self.stop_pulsation_processing,
+        ).pack(side=viewer.tk.LEFT, padx=(5, 0))
 
         viewer.ttk.Label(
             frame,
             textvariable=self.pi2_status_var,
             wraplength=900,
-        ).grid(row=2, column=2, columnspan=2, sticky="w", padx=(8, 0), pady=(6, 0))
+        ).grid(row=3, column=2, columnspan=2, sticky="w", padx=(8, 0), pady=(6, 0))
 
     # ------------------------------------------------------------------
     # Multi-station selection
     # ------------------------------------------------------------------
 
     def set_loaded_data(self, data: viewer.LoadedMagneticData) -> None:
+        requested_plot_mode = self.plot_mode_var.get().strip()
         self.selected_station_indices.clear()
         self._pi2_results.clear()
         self._pi3_ps6_map_cache = None
@@ -2814,6 +3091,14 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
         self._supermag_ulf_reference = {}
         self._map_vector_derivative_cache = None
         super().set_loaded_data(data)
+        # Loading station data initializes station/time controls, but must not
+        # silently turn the independent indices mode into a component stack.
+        if requested_plot_mode == "sm_indices":
+            self.plot_mode_var.set("sm_indices")
+            if self._last_supermag_indices is not None:
+                index_start, index_end, _times, _values = self._last_supermag_indices
+                self.map_start_entry_var.set(self._format_gui_time(index_start))
+                self.map_end_entry_var.set(self._format_gui_time(index_end))
         self.pi2_coordinate_var.set("GEO" if data.geo is not None else "NEZ")
         self.pi2_start_var.set("")
         self.pi2_end_var.set("")
@@ -3829,6 +4114,19 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
     def clear_station_selection(self) -> None:
         self._apply_station_selection(set(), active_index=None)
 
+    def stop_pulsation_processing(self) -> None:
+        """Request cooperative cancellation of the active pulsation calculation."""
+        self._pulsation_processing_stopped = True
+        self.pi2_status_var.set("Stopping pulsation analysis…")
+
+    def _begin_pulsation_processing(self) -> None:
+        self._pulsation_processing_stopped = False
+
+    def _pulsation_processing_cancelled(self) -> bool:
+        # Process button events between station calculations so Stop remains responsive.
+        self.root.update()
+        return bool(self._pulsation_processing_stopped)
+
     def _confirm_small_region_map_analysis(
         self,
         analysis_name: str,
@@ -3965,11 +4263,26 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
         super().plot_selected_station()
         if self.single_plot_ax is None or self.single_canvas is None:
             return
+        # Give the title and legend separate, fixed rows.  Axis-relative title
+        # placement allowed them to collide when the embedded main-window plot
+        # was short, so the title now belongs to the figure itself.
+        title_text = self.single_plot_ax.get_title()
+        self.single_plot_ax.set_title("")
+        if self.single_figure is not None and title_text:
+            self.single_figure.suptitle(title_text, y=0.975)
+        legend = self.single_plot_ax.get_legend()
+        if legend is not None:
+            legend.set_bbox_to_anchor((0.5, 1.035))
+        if self.single_figure is not None:
+            self.single_figure.subplots_adjust(
+                left=0.08, right=0.90, top=0.74, bottom=0.18
+            )
         cursor_axes = (
             self._time_series_axes(self.single_figure)
             if self.single_figure is not None else [self.single_plot_ax]
         )
         self._attach_time_value_cursor(self.single_canvas, cursor_axes)
+        self._align_time_series_ticks(self.single_figure)
         onset = self._parse_optional_onset(strict=False)
         if onset is None:
             return
@@ -3993,7 +4306,10 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
             for handle, label in zip(handles, labels):
                 unique[label] = handle
             self.single_plot_ax.legend(
-                list(unique.values()), list(unique.keys()), loc="upper right", fontsize=8
+                list(unique.values()), list(unique.keys()), loc="lower center",
+                bbox_to_anchor=(0.5, 1.035), ncol=min(5, len(unique)),
+                fontsize=self.single_plot_ax.yaxis.label.get_size(),
+                frameon=False,
             )
         self.single_canvas.draw_idle()
 
@@ -4004,14 +4320,17 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
             if self._shared_figure_legend(
                 self.manual_stack_figure, list(self._manual_stack_axes)
             ):
-                self.manual_stack_figure.subplots_adjust(top=0.85)
+                self.manual_stack_figure.subplots_adjust(top=0.94)
             self._attach_time_value_cursor(
                 self.manual_stack_canvas,
                 self._time_series_axes(self.manual_stack_figure),
             )
 
     def create_selected_plots(self) -> None:
-        """Create inherited plots and add readouts to new stack windows."""
+        """Dispatch indices independently; enhance inherited station stacks."""
+        if self.plot_mode_var.get().strip() == "sm_indices":
+            self.plot_supermag_indices()
+            return
         super().create_selected_plots()
         for record in getattr(self, "_automatic_stack_plots", []):
             canvas = record.get("canvas")
@@ -4439,8 +4758,8 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
             padding=8,
         ).grid(row=0, column=0, columnspan=5, sticky="w")
         for row, label in enumerate(labels, 1):
-            low = viewer.tk.StringVar(value=f"{common_min:.6g}")
-            high = viewer.tk.StringVar(value=f"{common_max:.6g}")
+            low = viewer.tk.StringVar(value="-20")
+            high = viewer.tk.StringVar(value="20")
             variables.append((low, high))
             viewer.ttk.Label(dialog, text=label, padding=4).grid(row=row, column=0)
             viewer.ttk.Label(dialog, text="cmin").grid(row=row, column=1)
@@ -4802,9 +5121,14 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
 
     @staticmethod
     def _configure_time_axis(axis) -> None:
-        locator = mdates.AutoDateLocator(minticks=4, maxticks=10)
+        locator = mdates.AutoDateLocator(
+            minticks=4, maxticks=10,
+            interval_multiples=True, tz=timezone.utc,
+        )
         axis.xaxis.set_major_locator(locator)
-        axis.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M"))
+        axis.xaxis.set_major_formatter(
+            mdates.DateFormatter("%H:%M", tz=timezone.utc)
+        )
 
     @classmethod
     def _configure_scalogram_axis(
@@ -5034,7 +5358,7 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
 
     @staticmethod
     def _shared_figure_legend(
-        figure: Figure, axes: list[Any], fontsize: int = 8
+        figure: Figure, axes: list[Any], fontsize: Optional[float] = None
     ) -> bool:
         """Replace matching subplot legends with one legend below the title."""
         groups: list[tuple[list[Any], list[str]]] = []
@@ -5050,7 +5374,7 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
                 )
         for legend in list(figure.legends):
             legend.remove()
-        if len(groups) < 2 or any(
+        if not groups or any(
             labels != groups[0][1] for _handles, labels in groups[1:]
         ):
             return False
@@ -5059,9 +5383,15 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
             if legend is not None:
                 legend.remove()
         handles, labels = groups[0]
+        if fontsize is None:
+            fontsize = max(
+                float(axis.yaxis.label.get_size()) for axis in axes
+            )
+        title_text = figure._suptitle.get_text().strip() if figure._suptitle else ""
+        legend_y = 0.94 if title_text else 0.995
         figure.legend(
-            handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.91),
-            ncol=min(5, len(labels)), fontsize=fontsize,
+            handles, labels, loc="upper center", bbox_to_anchor=(0.5, legend_y),
+            ncol=min(5, len(labels)), fontsize=fontsize, frameon=False,
         )
         return True
 
@@ -5381,7 +5711,7 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
         reference["log_base"] = base
         reference["band_linear"] = band_linear
         reference["total_linear"] = total_linear
-        reference["total_log10"] = ExploreMagAnalyzer._positive_log10(total_linear)
+        reference["total_log10"] = _GroundAnalysis._positive_log10(total_linear)
         return reference
 
     def _official_supermag_reference_for_station(
@@ -5666,6 +5996,7 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
         ] = None,
         component_artists: Optional[dict[str, list[Any]]] = None,
         export_callback: Optional[Callable[[], None]] = None,
+        subplot_controls: Optional[list[tuple[str, Any]]] = None,
     ) -> None:
         window = viewer.tk.Toplevel(self.root)
         window.title(title)
@@ -5688,9 +6019,60 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
                 command=export_callback,
             ).pack(side=viewer.tk.RIGHT, padx=(0, 5))
 
+        subplot_variables: dict[Any, Any] = {}
+        subplot_status = None
+        if subplot_controls:
+            subplot_frame = viewer.ttk.LabelFrame(
+                window, text="Subplots shown", padding=(6, 4)
+            )
+            subplot_frame.pack(fill=viewer.tk.X, padx=5, pady=(0, 5))
+            for label, axis in subplot_controls:
+                variable = viewer.tk.BooleanVar(value=True)
+                subplot_variables[axis] = variable
+                viewer.ttk.Checkbutton(
+                    subplot_frame,
+                    text=label,
+                    variable=variable,
+                ).pack(side=viewer.tk.LEFT, padx=(0, 10))
+            subplot_status = viewer.tk.StringVar(value="All subplots shown")
+            viewer.ttk.Label(
+                subplot_frame, textvariable=subplot_status, foreground="#555555"
+            ).pack(side=viewer.tk.RIGHT)
+
         container = viewer.ttk.Frame(window)
         container.pack(fill=viewer.tk.BOTH, expand=True)
         canvas = FigureCanvasTkAgg(figure, master=container)
+
+        if subplot_controls:
+            controlled_axes = [axis for _label, axis in subplot_controls]
+
+            def update_visible_subplots(*_args) -> None:
+                visible_axes = [
+                    axis for axis in controlled_axes
+                    if bool(subplot_variables[axis].get())
+                ]
+                if not visible_axes:
+                    # A time-series window must retain at least one plot.
+                    fallback = controlled_axes[0]
+                    subplot_variables[fallback].set(True)
+                    visible_axes = [fallback]
+                for axis in controlled_axes:
+                    axis.set_visible(axis in visible_axes)
+                grid = figure.add_gridspec(len(visible_axes), 1)
+                for row, axis in enumerate(visible_axes):
+                    axis.set_subplotspec(grid[row, 0])
+                    is_bottom = row == len(visible_axes) - 1
+                    axis.tick_params(axis="x", labelbottom=is_bottom)
+                    axis.set_xlabel("UTC (HH:MM)" if is_bottom else "")
+                figure.tight_layout(rect=(0, 0, 1, 0.965))
+                if subplot_status is not None:
+                    subplot_status.set(
+                        f"{len(visible_axes)} of {len(controlled_axes)} subplots shown"
+                    )
+                canvas.draw_idle()
+
+            for variable in subplot_variables.values():
+                variable.trace_add("write", update_visible_subplots)
 
         if self._shared_figure_legend(figure, list(figure.axes)):
             figure.subplots_adjust(top=0.84)
@@ -5711,7 +6093,7 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
                         [line.get_label() for line in visible_lines],
                         loc="upper right",
                         ncol=min(3, len(visible_lines)),
-                        fontsize=8,
+                        fontsize=axis.yaxis.label.get_size(),
                     )
                 elif legend is not None:
                     legend.remove()
@@ -5766,6 +6148,1156 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
 
         window.protocol("WM_DELETE_WINDOW", close_window)
 
+    # ------------------------------------------------------------------
+    # Multi-station spatial pulsation analyses
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _wrapped_longitude_separation(lon_a: float, lon_b: float) -> float:
+        """Return the smaller absolute geographic-longitude separation."""
+        return float(abs(((float(lon_b) - float(lon_a) + 180.0) % 360.0) - 180.0))
+
+    def _selected_spatial_station_indices(
+        self,
+        minimum: int,
+        analysis_name: str,
+    ) -> list[int]:
+        if self.data is None:
+            raise ValueError("Open or download a magnetic data file first.")
+        selected = [
+            int(index)
+            for index in sorted(self.selected_station_indices)
+            if 0 <= int(index) < len(self.data.station_codes)
+            and np.isfinite(self.data.glat[int(index)])
+            and np.isfinite(self.data.glon[int(index)])
+        ]
+        if len(selected) < int(minimum):
+            raise ValueError(
+                f"{analysis_name} requires at least {minimum} map-selected stations "
+                "with finite latitude/longitude coordinates. Left-click stations on "
+                "the main map to select them."
+            )
+        return selected
+
+    def _station_component_series(
+        self,
+        station_index: int,
+        start: datetime,
+        end: datetime,
+        component_index: int,
+    ) -> tuple[np.ndarray, np.ndarray, float, str, str]:
+        """Return one continuous finite component series on its native time grid."""
+        if self.data is None:
+            raise ValueError("No magnetic data are loaded.")
+        coordinate_data, horizontal_labels, coordinate_name = self._pulsation_coordinate_data()
+        all_times = self._time_array_ns(self.data.times)
+        start64 = np.datetime64(start.replace(tzinfo=None), "ns")
+        end64 = np.datetime64(end.replace(tzinfo=None), "ns")
+        mask = (all_times >= start64) & (all_times <= end64)
+        values = viewer.mask_bad_magnetometer_values(
+            coordinate_data[int(station_index), :, int(component_index)]
+        )
+        values = np.asarray(values[mask], dtype=float)
+        times = all_times[mask]
+        finite = np.isfinite(values)
+        if np.count_nonzero(finite) < 32:
+            code = str(self.data.station_codes[int(station_index)])
+            raise ValueError(f"{code} has fewer than 32 finite samples in the interval.")
+        times = times[finite]
+        values = values[finite]
+        seconds = times.astype("datetime64[ns]").astype(np.int64).astype(float) / 1.0e9
+        differences = np.diff(seconds)
+        differences = differences[np.isfinite(differences) & (differences > 0.0)]
+        if not len(differences):
+            raise ValueError("Could not determine a positive station cadence.")
+        cadence = float(np.median(differences))
+        largest_gap = float(np.max(differences))
+        if largest_gap > 1.5 * cadence:
+            code = str(self.data.station_codes[int(station_index)])
+            raise ValueError(
+                f"{code} contains a {largest_gap:g} s gap, larger than 1.5 times "
+                f"its {cadence:g} s cadence. Cross-phase is not calculated across gaps."
+            )
+        return seconds, values, cadence, horizontal_labels[int(component_index)], coordinate_name
+
+    def _cross_phase_pair_spectrum(
+        self,
+        first_index: int,
+        second_index: int,
+        start: datetime,
+        end: datetime,
+        component_index: int,
+        minimum_period_s: float,
+        maximum_period_s: float,
+    ) -> dict[str, Any]:
+        """Calculate cross phase/coherence for one station pair.
+
+        scipy.signal.csd(first, second) uses conj(first) * second, so the
+        reported phase is the second station relative to the first station.
+        """
+        t1, x1, dt1, component_label, coordinate_name = self._station_component_series(
+            first_index, start, end, component_index
+        )
+        t2, x2, dt2, _label2, _coordinate2 = self._station_component_series(
+            second_index, start, end, component_index
+        )
+        common_cadence = max(float(dt1), float(dt2))
+        overlap_start = max(float(t1[0]), float(t2[0]))
+        overlap_end = min(float(t1[-1]), float(t2[-1]))
+        if overlap_end <= overlap_start:
+            raise ValueError("The two station records do not overlap in time.")
+        sample_count = int(np.floor((overlap_end - overlap_start) / common_cadence)) + 1
+        if sample_count < 64:
+            raise ValueError("The common pair interval contains fewer than 64 samples.")
+        common_time = overlap_start + np.arange(sample_count, dtype=float) * common_cadence
+        first = np.interp(common_time, t1, x1)
+        second = np.interp(common_time, t2, x2)
+
+        duration_s = (sample_count - 1) * common_cadence
+        effective_minimum = max(float(minimum_period_s), 2.2 * common_cadence)
+        # Keep enough cycles in a Welch segment to make phase estimates useful.
+        effective_maximum = min(float(maximum_period_s), duration_s / 3.0)
+        if effective_maximum <= effective_minimum * 1.05:
+            raise ValueError(
+                f"The common {duration_s:g} s record cannot resolve a useful "
+                f"{minimum_period_s:g}–{maximum_period_s:g} s cross-phase band."
+            )
+
+        desired_nperseg = int(round(4.0 * effective_maximum / common_cadence))
+        nperseg = min(sample_count // 2, max(64, desired_nperseg))
+        nperseg = max(16, int(nperseg))
+        noverlap = nperseg // 2
+        step = nperseg - noverlap
+        segment_count = 1 + (sample_count - nperseg) // max(step, 1)
+        if segment_count < 3:
+            nperseg = max(16, sample_count // 2)
+            noverlap = nperseg // 2
+            step = nperseg - noverlap
+            segment_count = 1 + (sample_count - nperseg) // max(step, 1)
+        if segment_count < 3:
+            raise ValueError("At least three Welch segments are required for cross-phase.")
+
+        frequency, p_first = scipy_signal.welch(
+            first,
+            fs=1.0 / common_cadence,
+            nperseg=nperseg,
+            noverlap=noverlap,
+            detrend="linear",
+            scaling="density",
+        )
+        _, p_second = scipy_signal.welch(
+            second,
+            fs=1.0 / common_cadence,
+            nperseg=nperseg,
+            noverlap=noverlap,
+            detrend="linear",
+            scaling="density",
+        )
+        _, cross = scipy_signal.csd(
+            first,
+            second,
+            fs=1.0 / common_cadence,
+            nperseg=nperseg,
+            noverlap=noverlap,
+            detrend="linear",
+            scaling="density",
+        )
+        denominator = p_first * p_second
+        coherence = np.full_like(p_first, np.nan, dtype=float)
+        valid = denominator > 0.0
+        coherence[valid] = np.clip(np.abs(cross[valid]) ** 2 / denominator[valid], 0.0, 1.0)
+        phase_deg = np.degrees(np.angle(cross))
+        amplitude_ratio = np.full_like(p_first, np.nan, dtype=float)
+        positive = p_first > 0.0
+        amplitude_ratio[positive] = np.sqrt(np.maximum(p_second[positive], 0.0) / p_first[positive])
+
+        band = (
+            (frequency > 0.0)
+            & (frequency >= 1.0 / effective_maximum)
+            & (frequency <= 1.0 / effective_minimum)
+        )
+        if np.count_nonzero(band) < 3:
+            raise ValueError("The Welch frequency grid contains fewer than three bins in the band.")
+        period = 1.0 / frequency[band]
+        order = np.argsort(period)
+        period = period[order]
+        phase_deg = phase_deg[band][order]
+        coherence = coherence[band][order]
+        amplitude_ratio = amplitude_ratio[band][order]
+        p_first = p_first[band][order]
+        p_second = p_second[band][order]
+        frequency = frequency[band][order]
+
+        return {
+            "first_index": int(first_index),
+            "second_index": int(second_index),
+            "component_label": component_label,
+            "coordinate_name": coordinate_name,
+            "cadence_s": common_cadence,
+            "period_s": period,
+            "frequency_hz": frequency,
+            "phase_deg": phase_deg,
+            "coherence": coherence,
+            "amplitude_ratio": amplitude_ratio,
+            "first_psd": p_first,
+            "second_psd": p_second,
+            "effective_minimum_period_s": float(effective_minimum),
+            "effective_maximum_period_s": float(effective_maximum),
+            "welch_segments": int(segment_count),
+        }
+
+    def _ask_cross_phase_settings(
+        self,
+        selected: list[int],
+    ) -> Optional[dict[str, Any]]:
+        if self.data is None:
+            return None
+        start, end = self._plot_interval()
+        coordinate_data, horizontal_labels, coordinate_name = self._pulsation_coordinate_data()
+        del coordinate_data
+        codes = [str(self.data.station_codes[index]) for index in selected]
+        ordered_codes = [
+            str(self.data.station_codes[index])
+            for index in sorted(selected, key=lambda idx: float(self.data.glat[idx]))
+        ]
+
+        dialog = viewer.tk.Toplevel(self.root)
+        dialog.title("Latitudinal cross-phase settings")
+        dialog.transient(self._dialog_parent() or self.root)
+        dialog.resizable(False, False)
+        body = viewer.ttk.Frame(dialog, padding=10)
+        body.pack(fill=viewer.tk.BOTH, expand=True)
+
+        start_var = viewer.tk.StringVar(value=self._format_gui_time(start))
+        end_var = viewer.tk.StringVar(value=self._format_gui_time(end))
+        period_min_var = viewer.tk.StringVar(value="10")
+        period_max_var = viewer.tk.StringVar(value="600")
+        coherence_var = viewer.tk.StringVar(value="0.5")
+        component_var = viewer.tk.StringVar(value="Northward")
+        mode_var = viewer.tk.StringVar(value="Adjacent latitude pairs")
+        reference_var = viewer.tk.StringVar(value=ordered_codes[len(ordered_codes) // 2])
+
+        rows = (
+            ("Analysis start (UTC)", start_var),
+            ("Analysis end (UTC)", end_var),
+            ("Minimum period (s)", period_min_var),
+            ("Maximum period (s)", period_max_var),
+            ("Coherence mask threshold", coherence_var),
+        )
+        for row, (label, variable) in enumerate(rows):
+            viewer.ttk.Label(body, text=label).grid(row=row, column=0, sticky="w", pady=3)
+            viewer.ttk.Entry(body, textvariable=variable, width=27).grid(
+                row=row, column=1, sticky="ew", padx=(8, 0), pady=3
+            )
+
+        row = len(rows)
+        viewer.ttk.Label(body, text="Component").grid(row=row, column=0, sticky="w", pady=3)
+        viewer.ttk.Combobox(
+            body,
+            textvariable=component_var,
+            values=("Northward", "Eastward"),
+            state="readonly",
+            width=24,
+        ).grid(row=row, column=1, sticky="ew", padx=(8, 0), pady=3)
+        row += 1
+        viewer.ttk.Label(body, text="Pairing").grid(row=row, column=0, sticky="w", pady=3)
+        viewer.ttk.Combobox(
+            body,
+            textvariable=mode_var,
+            values=("Adjacent latitude pairs", "Reference station"),
+            state="readonly",
+            width=24,
+        ).grid(row=row, column=1, sticky="ew", padx=(8, 0), pady=3)
+        row += 1
+        viewer.ttk.Label(body, text="Reference station").grid(row=row, column=0, sticky="w", pady=3)
+        viewer.ttk.Combobox(
+            body,
+            textvariable=reference_var,
+            values=tuple(codes),
+            state="readonly",
+            width=24,
+        ).grid(row=row, column=1, sticky="ew", padx=(8, 0), pady=3)
+        row += 1
+        viewer.ttk.Label(
+            body,
+            text=(
+                f"Coordinates: {coordinate_name}. Adjacent mode sorts stations by geographic "
+                "latitude. Cross phase is station 2 relative to station 1 (conj(S1)·S2)."
+            ),
+            wraplength=520,
+            foreground="#555555",
+        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(7, 2))
+
+        result: dict[str, Any] = {}
+        accepted = viewer.tk.BooleanVar(value=False)
+
+        def accept() -> None:
+            try:
+                parsed_start = self._parse_gui_datetime(start_var.get(), "Analysis start")
+                parsed_end = self._parse_gui_datetime(end_var.get(), "Analysis end")
+                if parsed_end <= parsed_start:
+                    raise ValueError("Analysis end must be later than analysis start.")
+                pmin = float(period_min_var.get())
+                pmax = float(period_max_var.get())
+                if not np.isfinite(pmin) or not np.isfinite(pmax) or pmin <= 0 or pmax <= pmin:
+                    raise ValueError("Period limits must be positive with minimum < maximum.")
+                coh = float(coherence_var.get())
+                if not np.isfinite(coh) or not 0.0 <= coh <= 1.0:
+                    raise ValueError("Coherence threshold must be between 0 and 1.")
+            except ValueError as exc:
+                viewer.messagebox.showerror("Cross-phase settings", str(exc), parent=dialog)
+                return
+            result.update(
+                start=parsed_start,
+                end=parsed_end,
+                period_min=pmin,
+                period_max=pmax,
+                coherence_threshold=coh,
+                component_index=0 if component_var.get() == "Northward" else 1,
+                pairing=mode_var.get(),
+                reference=reference_var.get(),
+            )
+            accepted.set(True)
+            dialog.destroy()
+
+        buttons = viewer.ttk.Frame(body)
+        buttons.grid(row=row + 1, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        viewer.ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right")
+        viewer.ttk.Button(buttons, text="Analyze", command=accept).pack(side="right", padx=(0, 6))
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        dialog.grab_set()
+        self.root.wait_window(dialog)
+        return result if accepted.get() else None
+
+    def _export_cross_phase_results(
+        self,
+        results: list[dict[str, Any]],
+        start: datetime,
+        end: datetime,
+    ) -> None:
+        if self.data is None:
+            return
+        path = viewer.filedialog.asksaveasfilename(
+            title="Export latitudinal cross-phase data",
+            defaultextension=".csv",
+            filetypes=(("CSV", "*.csv"), ("All files", "*.*")),
+            initialfile=(
+                f"latitudinal_cross_phase_{start:%Y%m%d_%H%M%S}_"
+                f"{end:%Y%m%d_%H%M%S}.csv"
+            ),
+        )
+        if not path:
+            return
+        with open(path, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow([
+                "station_1", "station_2", "station_1_glat_deg", "station_2_glat_deg",
+                "pair_mid_glat_deg", "longitude_separation_deg", "component",
+                "period_s", "frequency_mHz", "cross_phase_deg_station2_relative_station1",
+                "magnitude_squared_coherence", "amplitude_ratio_station2_over_station1",
+                "station_1_PSD_nT2_per_Hz", "station_2_PSD_nT2_per_Hz",
+            ])
+            for item in results:
+                i = int(item["first_index"])
+                j = int(item["second_index"])
+                code_i = str(self.data.station_codes[i])
+                code_j = str(self.data.station_codes[j])
+                lat_i = float(self.data.glat[i])
+                lat_j = float(self.data.glat[j])
+                lon_sep = self._wrapped_longitude_separation(self.data.glon[i], self.data.glon[j])
+                for k in range(len(item["period_s"])):
+                    writer.writerow([
+                        code_i, code_j, lat_i, lat_j, 0.5 * (lat_i + lat_j), lon_sep,
+                        item["component_label"], float(item["period_s"][k]),
+                        float(item["frequency_hz"][k]) * 1000.0,
+                        float(item["phase_deg"][k]), float(item["coherence"][k]),
+                        float(item["amplitude_ratio"][k]), float(item["first_psd"][k]),
+                        float(item["second_psd"][k]),
+                    ])
+        self.status_var.set(f"Exported cross-phase data: {path}")
+
+    def show_latitudinal_cross_phase(self) -> None:
+        """Analyze cross phase between multiple stations selected on the main map."""
+        try:
+            self._require_scipy()
+            selected = self._selected_spatial_station_indices(2, "Latitudinal cross-phase")
+            settings = self._ask_cross_phase_settings(selected)
+            if settings is None:
+                return
+        except (ValueError, RuntimeError) as exc:
+            viewer.messagebox.showerror("Latitudinal cross-phase", str(exc))
+            return
+
+        ordered = sorted(selected, key=lambda index: float(self.data.glat[index]))
+        if settings["pairing"] == "Reference station":
+            lookup = {str(self.data.station_codes[index]): index for index in selected}
+            reference_index = lookup.get(str(settings["reference"]))
+            if reference_index is None:
+                viewer.messagebox.showerror(
+                    "Latitudinal cross-phase", "The selected reference station is unavailable."
+                )
+                return
+            pairs = [(reference_index, index) for index in ordered if index != reference_index]
+        else:
+            pairs = list(zip(ordered[:-1], ordered[1:]))
+
+        longitude_separations = [
+            self._wrapped_longitude_separation(self.data.glon[i], self.data.glon[j])
+            for i, j in pairs
+        ]
+        if longitude_separations and max(longitude_separations) > 15.0:
+            if not viewer.messagebox.askyesno(
+                "Cross-phase station geometry",
+                "At least one selected pair is separated by more than 15° in geographic "
+                "longitude. Classical latitudinal cross-phase analysis is strongest for "
+                "approximately meridional station chains. Continue anyway?",
+            ):
+                self.pi2_status_var.set("Latitudinal cross-phase analysis cancelled.")
+                return
+
+        results: list[dict[str, Any]] = []
+        failures: list[str] = []
+        for number, (first_index, second_index) in enumerate(pairs, start=1):
+            first_code = str(self.data.station_codes[first_index])
+            second_code = str(self.data.station_codes[second_index])
+            self.pi2_status_var.set(
+                f"Cross-phase {first_code}–{second_code} ({number}/{len(pairs)})…"
+            )
+            self.root.update_idletasks()
+            try:
+                results.append(
+                    self._cross_phase_pair_spectrum(
+                        first_index,
+                        second_index,
+                        settings["start"],
+                        settings["end"],
+                        settings["component_index"],
+                        settings["period_min"],
+                        settings["period_max"],
+                    )
+                )
+            except Exception as exc:
+                failures.append(f"{first_code}–{second_code}: {exc}")
+
+        if not results:
+            viewer.messagebox.showerror(
+                "Latitudinal cross-phase",
+                "No station pair produced a valid cross-phase spectrum.\n\n" + "\n".join(failures[:10]),
+            )
+            return
+
+        coherence_threshold = float(settings["coherence_threshold"])
+        figure = Figure(figsize=(14.5, 9.5), dpi=100)
+        phase_axis = figure.add_subplot(2, 2, 1)
+        coherence_axis = figure.add_subplot(2, 2, 2)
+        ratio_axis = figure.add_subplot(2, 2, 3)
+        contour_axis = figure.add_subplot(2, 2, 4)
+
+        pair_labels: list[str] = []
+        mid_latitudes: list[float] = []
+        for item in results:
+            i = int(item["first_index"])
+            j = int(item["second_index"])
+            code_i = str(self.data.station_codes[i])
+            code_j = str(self.data.station_codes[j])
+            label = f"{code_i}→{code_j}"
+            pair_labels.append(label)
+            mid_latitudes.append(0.5 * (float(self.data.glat[i]) + float(self.data.glat[j])))
+            periods = np.asarray(item["period_s"], dtype=float)
+            phase_axis.plot(periods, item["phase_deg"], label=label, linewidth=1.0)
+            coherence_axis.plot(periods, item["coherence"], label=label, linewidth=1.0)
+            ratio_axis.plot(periods, item["amplitude_ratio"], label=label, linewidth=1.0)
+
+        phase_axis.axhline(0.0, color="0.35", linewidth=0.8)
+        phase_axis.set_ylim(-180.0, 180.0)
+        phase_axis.set_yticks([-180, -90, 0, 90, 180])
+        phase_axis.set_ylabel("Cross phase (deg)")
+        phase_axis.set_title("Station 2 phase relative to station 1")
+        coherence_axis.axhline(
+            coherence_threshold, color="0.35", linestyle="--", linewidth=0.9,
+            label=f"Mask threshold {coherence_threshold:.2f}",
+        )
+        coherence_axis.set_ylim(0.0, 1.05)
+        coherence_axis.set_ylabel("Magnitude-squared coherence")
+        coherence_axis.set_title("Interstation coherence")
+        ratio_axis.axhline(1.0, color="0.35", linewidth=0.8)
+        ratio_axis.set_ylabel("Amplitude ratio (station 2 / station 1)")
+        ratio_axis.set_title("Spectral amplitude ratio")
+
+        for axis in (phase_axis, coherence_axis, ratio_axis):
+            axis.set_xscale("log")
+            axis.set_xlabel("Period (s)")
+            axis.grid(True, which="both", alpha=0.28)
+        if len(results) <= 10:
+            phase_axis.legend(fontsize=phase_axis.yaxis.label.get_size(), loc="best")
+            coherence_axis.legend(
+                fontsize=coherence_axis.yaxis.label.get_size(), loc="best"
+            )
+            ratio_axis.legend(fontsize=ratio_axis.yaxis.label.get_size(), loc="best")
+
+        # Build a common log-period grid and interpolate phase circularly.
+        common_min = max(float(np.nanmin(item["period_s"])) for item in results)
+        common_max = min(float(np.nanmax(item["period_s"])) for item in results)
+        if len(results) >= 2 and common_max > common_min * 1.02:
+            period_grid = np.geomspace(common_min, common_max, 140)
+            phase_rows = []
+            coherence_rows = []
+            for item in results:
+                periods = np.asarray(item["period_s"], dtype=float)
+                radians = np.radians(np.asarray(item["phase_deg"], dtype=float))
+                cos_interp = np.interp(period_grid, periods, np.cos(radians))
+                sin_interp = np.interp(period_grid, periods, np.sin(radians))
+                phase_rows.append(np.degrees(np.arctan2(sin_interp, cos_interp)))
+                coherence_rows.append(
+                    np.interp(period_grid, periods, np.asarray(item["coherence"], dtype=float))
+                )
+            order = np.argsort(mid_latitudes)
+            latitudes = np.asarray(mid_latitudes, dtype=float)[order]
+            phase_matrix = np.asarray(phase_rows, dtype=float)[order]
+            coherence_matrix = np.asarray(coherence_rows, dtype=float)[order]
+            phase_matrix = np.ma.array(
+                phase_matrix,
+                mask=(~np.isfinite(phase_matrix)) | (coherence_matrix < coherence_threshold),
+            )
+            mesh = contour_axis.pcolormesh(
+                period_grid,
+                latitudes,
+                phase_matrix,
+                shading="auto",
+                cmap="twilight_shifted",
+                vmin=-180.0,
+                vmax=180.0,
+            )
+            figure.colorbar(mesh, ax=contour_axis, pad=0.02, label="Cross phase (deg)")
+            contour_axis.set_xscale("log")
+            contour_axis.set_xlabel("Period (s)")
+            contour_axis.set_ylabel("Geographic pair-midpoint latitude (deg)")
+            contour_axis.set_title(
+                f"Latitude–period cross phase (coherence ≥ {coherence_threshold:.2f})"
+            )
+            contour_axis.grid(True, which="both", alpha=0.18)
+        else:
+            contour_axis.axis("off")
+            contour_axis.text(
+                0.5,
+                0.5,
+                "Select at least three successful stations\nfor a latitude–period phase image.",
+                ha="center",
+                va="center",
+                transform=contour_axis.transAxes,
+            )
+
+        component_label = results[0]["component_label"]
+        coordinate_name = results[0]["coordinate_name"]
+        figure.suptitle(
+            f"Latitudinal cross-phase — {component_label} component ({coordinate_name})\n"
+            f"{self._format_gui_time(settings['start'])} to "
+            f"{self._format_gui_time(settings['end'])} UTC",
+            fontsize=13,
+        )
+        figure.text(
+            0.5,
+            0.012,
+            "Adjacent-pair arrows indicate the phase convention: station 2 relative to station 1. "
+            "Latitude shown here is geographic latitude.",
+            ha="center",
+            fontsize=8,
+        )
+        figure.tight_layout(rect=(0.0, 0.035, 1.0, 0.95))
+        self._new_figure_window(
+            "Latitudinal cross-phase",
+            figure,
+            "latitudinal_cross_phase.png",
+            geometry="1500x980",
+            export_callback=lambda results=results, start=settings["start"], end=settings["end"]: (
+                self._export_cross_phase_results(results, start, end)
+            ),
+        )
+        self.pi2_status_var.set(
+            f"Latitudinal cross-phase completed for {len(results)}/{len(pairs)} station pairs."
+        )
+        if failures:
+            viewer.messagebox.showwarning(
+                "Some cross-phase pairs failed", "\n\n".join(failures[:10])
+            )
+
+    @classmethod
+    def _causal_ulf_band_power(
+        cls,
+        horizontal_values: np.ndarray,
+        cadence_s: float,
+        minimum_period_s: float,
+        maximum_period_s: float,
+    ) -> tuple[np.ndarray, float, float, float]:
+        """Return causal Butterworth horizontal power for onset timing.
+
+        Unlike the zero-phase filters used for display products, this detector
+        uses ``sosfilt`` so future samples cannot create an apparent onset before
+        the disturbance.  The squared horizontal output is smoothed with a
+        trailing mean.  Absolute threshold-crossing times can lag the physical
+        onset by the causal filter response, but interstation delay contours do
+        not suffer from acausal pre-ringing.
+        """
+        values = np.asarray(horizontal_values, dtype=float)
+        cadence = float(cadence_s)
+        if values.ndim != 2 or values.shape[1] < 2 or len(values) < 32:
+            raise ValueError("ULF onset input must contain at least 32 two-component samples.")
+        if not np.isfinite(cadence) or cadence <= 0.0:
+            raise ValueError("A positive cadence is required for ULF onset analysis.")
+        effective_minimum = max(float(minimum_period_s), 2.2 * cadence)
+        effective_maximum = float(maximum_period_s)
+        if effective_maximum <= effective_minimum * 1.02:
+            raise ValueError(
+                f"A {cadence:g} s cadence cannot resolve the requested "
+                f"{minimum_period_s:g}–{maximum_period_s:g} s onset band."
+            )
+        sampling_frequency = 1.0 / cadence
+        low_frequency = 1.0 / effective_maximum
+        high_frequency = 1.0 / effective_minimum
+        sos = scipy_signal.butter(
+            4,
+            [low_frequency, high_frequency],
+            btype="bandpass",
+            fs=sampling_frequency,
+            output="sos",
+        )
+        filtered = scipy_signal.sosfilt(sos, values[:, :2], axis=0)
+        instantaneous_power = np.sum(filtered**2, axis=1)
+        smoothing_seconds = min(10.0, max(2.0 * cadence, effective_minimum / 4.0))
+        smoothing_samples = max(1, int(round(smoothing_seconds / cadence)))
+        if smoothing_samples > 1:
+            kernel = np.ones(smoothing_samples, dtype=float) / float(smoothing_samples)
+            # A trailing mean keeps the timing detector causal.
+            smoothed = np.convolve(instantaneous_power, kernel, mode="full")[: len(instantaneous_power)]
+        else:
+            smoothed = instantaneous_power
+        return (
+            np.asarray(smoothed, dtype=float),
+            float(effective_minimum),
+            float(effective_maximum),
+            float(smoothing_samples * cadence),
+        )
+
+    @staticmethod
+    def _first_sustained_threshold_crossing(
+        values: np.ndarray,
+        threshold: float,
+        minimum_samples: int,
+    ) -> Optional[int]:
+        above = np.asarray(values, dtype=float) > float(threshold)
+        minimum_samples = max(1, int(minimum_samples))
+        if not np.any(above):
+            return None
+        padded = np.r_[False, above, False]
+        changes = np.diff(padded.astype(np.int8))
+        starts = np.flatnonzero(changes == 1)
+        ends = np.flatnonzero(changes == -1)
+        for start, end in zip(starts, ends):
+            if end - start >= minimum_samples:
+                return int(start)
+        return None
+
+    def _ask_ulf_onset_settings(self) -> Optional[dict[str, Any]]:
+        start, end = self._plot_interval()
+        duration = (end - start).total_seconds()
+        if duration <= 0:
+            raise ValueError("The current plot range is empty.")
+        quiet_fraction = 0.20
+        quiet_end = start + timedelta(seconds=max(1.0, duration * quiet_fraction))
+        analysis_start = quiet_end
+
+        dialog = viewer.tk.Toplevel(self.root)
+        dialog.title("ULF onset contour settings")
+        dialog.transient(self._dialog_parent() or self.root)
+        dialog.resizable(False, False)
+        body = viewer.ttk.Frame(dialog, padding=10)
+        body.pack(fill=viewer.tk.BOTH, expand=True)
+
+        variables = {
+            "quiet_start": viewer.tk.StringVar(value=self._format_gui_time(start)),
+            "quiet_end": viewer.tk.StringVar(value=self._format_gui_time(quiet_end)),
+            "analysis_start": viewer.tk.StringVar(value=self._format_gui_time(analysis_start)),
+            "analysis_end": viewer.tk.StringVar(value=self._format_gui_time(end)),
+            "period_min": viewer.tk.StringVar(value="24"),
+            "period_max": viewer.tk.StringVar(value="96"),
+            "sigma": viewer.tk.StringVar(value="2"),
+            "persistence": viewer.tk.StringVar(value="32"),
+        }
+        labels = (
+            ("Quiet interval start (UTC)", "quiet_start"),
+            ("Quiet interval end (UTC)", "quiet_end"),
+            ("Search interval start (UTC)", "analysis_start"),
+            ("Search interval end (UTC)", "analysis_end"),
+            ("Band period minimum (s)", "period_min"),
+            ("Band period maximum (s)", "period_max"),
+            ("Threshold sigma", "sigma"),
+            ("Minimum sustained duration (s)", "persistence"),
+        )
+        for row, (label, key) in enumerate(labels):
+            viewer.ttk.Label(body, text=label).grid(row=row, column=0, sticky="w", pady=3)
+            viewer.ttk.Entry(body, textvariable=variables[key], width=27).grid(
+                row=row, column=1, sticky="ew", padx=(8, 0), pady=3
+            )
+        viewer.ttk.Label(
+            body,
+            text=(
+                "Defaults reproduce the 24–96 s band and 32 s timing scale highlighted by "
+                "Murphy et al. (2009). ExploreMag uses a causal Butterworth horizontal-power "
+                "detector rather than their Meyer-DWT AWESOME algorithm. Threshold = quiet "
+                "mean + sigma·SD; causal filtering avoids pre-onset leakage from future samples."
+            ),
+            wraplength=560,
+            foreground="#555555",
+        ).grid(row=len(labels), column=0, columnspan=2, sticky="w", pady=(8, 2))
+
+        result: dict[str, Any] = {}
+        accepted = viewer.tk.BooleanVar(value=False)
+
+        def accept() -> None:
+            try:
+                quiet_start_value = self._parse_gui_datetime(variables["quiet_start"].get(), "Quiet start")
+                quiet_end_value = self._parse_gui_datetime(variables["quiet_end"].get(), "Quiet end")
+                analysis_start_value = self._parse_gui_datetime(
+                    variables["analysis_start"].get(), "Search start"
+                )
+                analysis_end_value = self._parse_gui_datetime(
+                    variables["analysis_end"].get(), "Search end"
+                )
+                if quiet_end_value <= quiet_start_value:
+                    raise ValueError("Quiet interval end must be later than its start.")
+                if analysis_end_value <= analysis_start_value:
+                    raise ValueError("Search interval end must be later than its start.")
+                if max(quiet_start_value, analysis_start_value) < min(quiet_end_value, analysis_end_value):
+                    raise ValueError("Quiet and onset-search intervals must not overlap.")
+                pmin = float(variables["period_min"].get())
+                pmax = float(variables["period_max"].get())
+                sigma = float(variables["sigma"].get())
+                persistence = float(variables["persistence"].get())
+                if not np.isfinite(pmin) or not np.isfinite(pmax) or pmin <= 0 or pmax <= pmin:
+                    raise ValueError("Band periods must be positive with minimum < maximum.")
+                if not np.isfinite(sigma) or sigma <= 0:
+                    raise ValueError("Threshold sigma must be positive.")
+                if not np.isfinite(persistence) or persistence <= 0:
+                    raise ValueError("Minimum sustained duration must be positive.")
+                quiet_duration = (quiet_end_value - quiet_start_value).total_seconds()
+                if quiet_duration < 3.0 * pmax:
+                    raise ValueError(
+                        f"The quiet interval should span at least three maximum periods "
+                        f"({3.0*pmax:g} s) for a stable threshold."
+                    )
+            except ValueError as exc:
+                viewer.messagebox.showerror("ULF onset settings", str(exc), parent=dialog)
+                return
+            result.update(
+                quiet_start=quiet_start_value,
+                quiet_end=quiet_end_value,
+                analysis_start=analysis_start_value,
+                analysis_end=analysis_end_value,
+                period_min=pmin,
+                period_max=pmax,
+                sigma=sigma,
+                persistence=persistence,
+            )
+            accepted.set(True)
+            dialog.destroy()
+
+        buttons = viewer.ttk.Frame(body)
+        buttons.grid(row=len(labels) + 1, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        viewer.ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right")
+        viewer.ttk.Button(buttons, text="Create contours", command=accept).pack(
+            side="right", padx=(0, 6)
+        )
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        dialog.grab_set()
+        self.root.wait_window(dialog)
+        return result if accepted.get() else None
+
+    def _station_ulf_onset_result(
+        self,
+        station_index: int,
+        settings: dict[str, Any],
+    ) -> dict[str, Any]:
+        if self.data is None:
+            raise ValueError("No magnetic data are loaded.")
+        all_times = self._time_array_ns(self.data.times)
+        available_start = self._datetime64_to_datetime(all_times[0])
+        available_end = self._datetime64_to_datetime(all_times[-1])
+        combined_start = min(settings["quiet_start"], settings["analysis_start"])
+        combined_end = max(settings["quiet_end"], settings["analysis_end"])
+        padding = 3.0 * float(settings["period_max"])
+        load_start = max(available_start, combined_start - timedelta(seconds=padding))
+        load_end = min(available_end, combined_end + timedelta(seconds=padding))
+        times, values, cadence, _labels, coordinate_name = self._prepare_station_timeseries(
+            station_index, load_start, load_end
+        )
+        band_power, effective_min, effective_max, smoothing_seconds = self._causal_ulf_band_power(
+            values[:, :2], cadence, settings["period_min"], settings["period_max"]
+        )
+        quiet_start64 = np.datetime64(settings["quiet_start"].replace(tzinfo=None), "ns")
+        quiet_end64 = np.datetime64(settings["quiet_end"].replace(tzinfo=None), "ns")
+        analysis_start64 = np.datetime64(settings["analysis_start"].replace(tzinfo=None), "ns")
+        analysis_end64 = np.datetime64(settings["analysis_end"].replace(tzinfo=None), "ns")
+        quiet_mask = (times >= quiet_start64) & (times <= quiet_end64)
+        search_mask = (times >= analysis_start64) & (times <= analysis_end64)
+        quiet_values = band_power[quiet_mask]
+        quiet_values = quiet_values[np.isfinite(quiet_values)]
+        if len(quiet_values) < max(8, int(round(3.0 * effective_max / cadence))):
+            raise ValueError("Too few quiet-time band-power samples for a stable threshold.")
+        quiet_mean = float(np.mean(quiet_values))
+        quiet_std = float(np.std(quiet_values, ddof=1)) if len(quiet_values) > 1 else 0.0
+        threshold = quiet_mean + float(settings["sigma"]) * quiet_std
+        search_indices = np.flatnonzero(search_mask)
+        if len(search_indices) < 2:
+            raise ValueError("The onset-search interval contains too few samples.")
+        minimum_samples = max(1, int(np.ceil(float(settings["persistence"]) / cadence)))
+        local_index = self._first_sustained_threshold_crossing(
+            band_power[search_mask], threshold, minimum_samples
+        )
+        onset_time = None
+        starts_above = bool(band_power[search_indices[0]] > threshold)
+        if local_index is not None:
+            onset_time = times[search_indices[int(local_index)]]
+        return {
+            "station_index": int(station_index),
+            "times": times,
+            "band_power": band_power,
+            "cadence_s": float(cadence),
+            "coordinate_name": coordinate_name,
+            "effective_min_period_s": effective_min,
+            "effective_max_period_s": effective_max,
+            "quiet_mean": quiet_mean,
+            "quiet_std": quiet_std,
+            "threshold": float(threshold),
+            "minimum_samples": int(minimum_samples),
+            "smoothing_seconds": float(smoothing_seconds),
+            "onset_time": onset_time,
+            "starts_above_threshold": starts_above,
+        }
+
+    def _export_ulf_onset_results(
+        self,
+        results: list[dict[str, Any]],
+        settings: dict[str, Any],
+        earliest_time: np.datetime64,
+    ) -> None:
+        if self.data is None:
+            return
+        path = viewer.filedialog.asksaveasfilename(
+            title="Export ULF onset contour data",
+            defaultextension=".csv",
+            filetypes=(("CSV", "*.csv"), ("All files", "*.*")),
+            initialfile=(
+                f"ULF_onset_contours_{settings['analysis_start']:%Y%m%d_%H%M%S}_"
+                f"{settings['analysis_end']:%Y%m%d_%H%M%S}.csv"
+            ),
+        )
+        if not path:
+            return
+        earliest_ns = earliest_time.astype("datetime64[ns]").astype(np.int64)
+        with open(path, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow([
+                "station", "geographic_latitude_deg", "geographic_longitude_deg",
+                "onset_utc", "delay_after_earliest_s", "threshold_nT2",
+                "quiet_mean_nT2", "quiet_std_nT2", "effective_period_min_s",
+                "effective_period_max_s", "cadence_s", "power_smoothing_s",
+                "starts_above_threshold",
+            ])
+            for item in results:
+                onset = item.get("onset_time")
+                if onset is None:
+                    continue
+                index = int(item["station_index"])
+                onset_ns = onset.astype("datetime64[ns]").astype(np.int64)
+                delay = (onset_ns - earliest_ns) / 1.0e9
+                writer.writerow([
+                    str(self.data.station_codes[index]), float(self.data.glat[index]),
+                    float(viewer.normalize_longitude(self.data.glon[index])),
+                    self._format_gui_time(self._datetime64_to_datetime(onset)), float(delay),
+                    float(item["threshold"]), float(item["quiet_mean"]),
+                    float(item["quiet_std"]), float(item["effective_min_period_s"]),
+                    float(item["effective_max_period_s"]), float(item["cadence_s"]),
+                    float(item.get("smoothing_seconds", np.nan)),
+                    bool(item["starts_above_threshold"]),
+                ])
+        self.status_var.set(f"Exported ULF onset data: {path}")
+
+    def show_ulf_onset_contour_map(self) -> None:
+        """Create a Murphy-style geographic contour map of ULF onset delays.
+
+        The visualization follows the onset-delay contour concept of Murphy et
+        al. (2009), while the numerical detector deliberately uses ExploreMag's
+        causal Butterworth horizontal-power detector rather than claiming to reproduce
+        the paper's Meyer-DWT AWESOME algorithm. The timing detector is causal,
+        specifically to avoid acausal pre-onset leakage.
+        """
+        try:
+            self._require_scipy()
+            selected = self._selected_spatial_station_indices(3, "ULF onset contour map")
+            settings = self._ask_ulf_onset_settings()
+            if settings is None:
+                return
+        except (ValueError, RuntimeError) as exc:
+            viewer.messagebox.showerror("ULF onset contour map", str(exc))
+            return
+
+        all_results: list[dict[str, Any]] = []
+        failures: list[str] = []
+        self._begin_pulsation_processing()
+        for number, station_index in enumerate(selected, start=1):
+            if self._pulsation_processing_cancelled():
+                self.pi2_status_var.set("Pulsation analysis stopped by user.")
+                return
+            code = str(self.data.station_codes[station_index])
+            self.pi2_status_var.set(
+                f"Detecting {settings['period_min']:g}–{settings['period_max']:g} s ULF onset "
+                f"at {code} ({number}/{len(selected)})…"
+            )
+            self.root.update_idletasks()
+            try:
+                all_results.append(self._station_ulf_onset_result(station_index, settings))
+            except Exception as exc:
+                failures.append(f"{code}: {exc}")
+
+        detected = [item for item in all_results if item.get("onset_time") is not None]
+        if len(detected) < 3:
+            message = (
+                f"Only {len(detected)} selected stations produced sustained above-threshold "
+                "ULF onsets. At least three are required for a 2-D contour map."
+            )
+            if failures:
+                message += "\n\nFailures:\n" + "\n".join(failures[:10])
+            viewer.messagebox.showerror("ULF onset contour map", message)
+            return
+
+        onset_ns = np.asarray(
+            [item["onset_time"].astype("datetime64[ns]").astype(np.int64) for item in detected],
+            dtype=np.int64,
+        )
+        earliest_ns = int(np.min(onset_ns))
+        earliest_time = np.datetime64(earliest_ns, "ns")
+        delays = (onset_ns - earliest_ns).astype(float) / 1.0e9
+        indices = np.asarray([int(item["station_index"]) for item in detected], dtype=int)
+        lats = np.asarray(self.data.glat[indices], dtype=float)
+        lons = np.asarray(viewer.normalize_longitude(self.data.glon[indices]), dtype=float)
+        codes = np.asarray(self.data.station_codes[indices], dtype=str)
+        all_finite = np.isfinite(self.data.glat) & np.isfinite(self.data.glon)
+        all_lats = np.asarray(self.data.glat[all_finite], dtype=float)
+        all_lons = np.asarray(
+            viewer.normalize_longitude(self.data.glon[all_finite]), dtype=float
+        )
+        center_lon, all_relative_lons, data_lon_span = viewer.choose_longitude_window(
+            all_lons
+        )
+        relative_lons = np.asarray(
+            viewer.normalize_longitude(lons - center_lon), dtype=float
+        )
+        data_lat_min, data_lat_max = float(np.min(all_lats)), float(np.max(all_lats))
+        data_lat_pad = max(2.0, 0.12 * max(data_lat_max - data_lat_min, 1.0))
+        data_rel_min = float(np.min(all_relative_lons))
+        data_rel_max = float(np.max(all_relative_lons))
+        data_lon_pad = max(3.0, 0.12 * max(data_rel_max - data_rel_min, 1.0))
+
+        points = np.column_stack((relative_lons, lats))
+        centred = points - np.mean(points, axis=0, keepdims=True)
+        if np.linalg.matrix_rank(centred) < 2:
+            viewer.messagebox.showerror(
+                "ULF onset contour map",
+                "The successful stations are nearly collinear. A 2-D onset contour map "
+                "requires stations distributed in both latitude and longitude.",
+            )
+            return
+        if scipy_Rbf is None:
+            viewer.messagebox.showerror(
+                "ULF onset contour map",
+                "SciPy's thin-plate radial-basis interpolator is unavailable in this environment.",
+            )
+            return
+
+        x_pad = max(3.0, 0.10 * max(float(np.ptp(relative_lons)), 1.0))
+        y_pad = max(2.0, 0.10 * max(float(np.ptp(lats)), 1.0))
+        x_grid = np.linspace(float(np.min(relative_lons)) - x_pad, float(np.max(relative_lons)) + x_pad, 180)
+        y_grid = np.linspace(float(np.min(lats)) - y_pad, float(np.max(lats)) + y_pad, 150)
+        grid_x, grid_y = np.meshgrid(x_grid, y_grid)
+        try:
+            rbf = scipy_Rbf(
+                relative_lons,
+                lats,
+                delays,
+                function="thin_plate",
+                smooth=1.0e-8,
+            )
+            grid_delay = np.asarray(rbf(grid_x, grid_y), dtype=float)
+        except Exception as exc:
+            viewer.messagebox.showerror(
+                "ULF onset contour map", f"Thin-plate onset interpolation failed:\n\n{exc}"
+            )
+            return
+
+        # Restrict the smooth surface to the station convex hull when SciPy's
+        # linear grid interpolation is available, avoiding unsupported far-field contours.
+        if getattr(viewer, "griddata", None) is not None:
+            hull_support = viewer.griddata(
+                points,
+                np.ones(len(points), dtype=float),
+                (grid_x, grid_y),
+                method="linear",
+            )
+            grid_delay[~np.isfinite(hull_support)] = np.nan
+        grid_delay = np.clip(grid_delay, 0.0, max(float(np.nanmax(delays)), 0.0))
+
+        contour_step = max(float(settings["persistence"]), 1.0)
+        max_delay = float(np.nanmax(delays))
+        if max_delay <= contour_step:
+            contour_levels = np.linspace(0.0, max(max_delay, 1.0), 5)
+        else:
+            contour_levels = np.arange(0.0, max_delay + contour_step, contour_step)
+        if len(np.unique(contour_levels)) < 2:
+            contour_levels = np.asarray([0.0, max(max_delay, 1.0)])
+
+        figure = Figure(figsize=(12.5, 8.5), dpi=100)
+        if viewer.HAS_CARTOPY:
+            projection = viewer.ccrs.PlateCarree(central_longitude=center_lon)
+            axis = figure.add_subplot(111, projection=projection)
+            axis.add_feature(viewer.cfeature.LAND, facecolor="#f0f0f0", edgecolor="none")
+            axis.add_feature(viewer.cfeature.OCEAN, facecolor="white")
+            axis.add_feature(viewer.cfeature.COASTLINE, linewidth=0.7)
+            axis.add_feature(viewer.cfeature.BORDERS, linewidth=0.5, linestyle=":")
+            axis.add_feature(viewer.cfeature.LAKES, alpha=0.45)
+            grid = axis.gridlines(
+                crs=viewer.ccrs.PlateCarree(), draw_labels=True,
+                linewidth=0.45, alpha=0.45, linestyle="--",
+            )
+            grid.top_labels = False
+            grid.right_labels = False
+            if data_lon_span >= 330.0:
+                axis.set_global()
+            else:
+                axis.set_extent(
+                    [max(-180.0, data_rel_min - data_lon_pad),
+                     min(180.0, data_rel_max + data_lon_pad),
+                     max(-90.0, data_lat_min - data_lat_pad),
+                     min(90.0, data_lat_max + data_lat_pad)],
+                    crs=projection,
+                )
+            axis.set_aspect("auto")
+            # Convert the relative-longitude grid back to physical longitude.
+            grid_lons = viewer.normalize_longitude(grid_x + center_lon)
+            filled = axis.contourf(
+                grid_lons, grid_y, grid_delay, levels=contour_levels,
+                cmap="pink_r", alpha=0.70, transform=viewer.ccrs.PlateCarree(), zorder=2,
+            )
+            lines = axis.contour(
+                grid_lons, grid_y, grid_delay, levels=contour_levels,
+                colors="black", linewidths=0.7, transform=viewer.ccrs.PlateCarree(), zorder=3,
+            )
+            scatter = axis.scatter(
+                lons, lats, c=delays, cmap="pink_r", s=72, edgecolors="black",
+                linewidths=0.8, transform=viewer.ccrs.PlateCarree(), zorder=8,
+            )
+            text_x = lons
+            text_transform = viewer.ccrs.PlateCarree()
+        else:
+            axis = figure.add_subplot(111)
+            filled = axis.contourf(
+                grid_x, grid_y, grid_delay, levels=contour_levels, cmap="pink_r", alpha=0.70
+            )
+            lines = axis.contour(
+                grid_x, grid_y, grid_delay, levels=contour_levels, colors="black", linewidths=0.7
+            )
+            scatter = axis.scatter(
+                relative_lons, lats, c=delays, cmap="pink_r", s=72,
+                edgecolors="black", linewidths=0.8, zorder=8,
+            )
+            text_x = relative_lons
+            text_transform = None
+            axis.set_xlabel(f"Longitude relative to {center_lon:.1f}°")
+            axis.set_ylabel("Geographic latitude (deg)")
+            axis.grid(True, alpha=0.25)
+            axis.set_xlim(data_rel_min - data_lon_pad, data_rel_max + data_lon_pad)
+            axis.set_ylim(data_lat_min - data_lat_pad, data_lat_max + data_lat_pad)
+
+        try:
+            axis.clabel(lines, inline=True, fontsize=8, fmt=lambda value: f"{value:.0f} s")
+        except Exception:
+            pass
+        earliest_local = np.flatnonzero(np.isclose(delays, np.min(delays)))
+        for local, (x, lat, code, delay) in enumerate(zip(text_x, lats, codes, delays)):
+            kwargs = dict(fontsize=8, ha="left", va="bottom", zorder=10)
+            if text_transform is not None:
+                kwargs["transform"] = text_transform
+            axis.text(float(x), float(lat), f"{code}\n{delay:.0f}s", **kwargs)
+        if len(earliest_local):
+            first = int(earliest_local[0])
+            star_kwargs = dict(
+                marker="*", s=260, facecolors="none", edgecolors="black",
+                linewidths=1.5, zorder=12,
+            )
+            if text_transform is not None:
+                star_kwargs["transform"] = text_transform
+            axis.scatter([float(text_x[first])], [float(lats[first])], **star_kwargs)
+
+        # Anchor the colorbar to the map axes itself so their rendered heights
+        # remain identical even for a very wide geographic extent.
+        colorbar_axis = inset_axes(
+            axis, width="3.2%", height="100%", loc="lower left",
+            bbox_to_anchor=(1.025, 0.0, 1.0, 1.0),
+            bbox_transform=axis.transAxes, borderpad=0,
+        )
+        figure.colorbar(
+            filled, cax=colorbar_axis,
+            label="Delay after earliest detected ULF onset (s)"
+        )
+        earliest_datetime = self._datetime64_to_datetime(earliest_time)
+        axis.set_title(
+            f"ULF onset-delay contours — {settings['period_min']:g}–{settings['period_max']:g} s\n"
+            f"Earliest detected onset: {self._format_gui_time(earliest_datetime)} UTC"
+        )
+        figure.text(
+            0.5,
+            0.018,
+            f"Causal horizontal band power; threshold = quiet mean + {settings['sigma']:g}σ; "
+            f"sustained ≥ {settings['persistence']:g} s. Thin-plate interpolation in geographic "
+            "latitude/longitude. Inspired by Murphy et al. (2009); not the Meyer-DWT AWESOME algorithm.",
+            ha="center",
+            fontsize=8,
+        )
+        figure.tight_layout(rect=(0.0, 0.04, 0.92, 0.97))
+        self._new_figure_window(
+            "ULF onset contour map",
+            figure,
+            "ULF_onset_contour_map.png",
+            geometry="1350x900",
+            export_callback=lambda detected=detected, settings=settings, earliest_time=earliest_time: (
+                self._export_ulf_onset_results(detected, settings, earliest_time)
+            ),
+        )
+        starts_above = sum(bool(item.get("starts_above_threshold")) for item in detected)
+        detected_indices = {int(item["station_index"]) for item in detected}
+        no_onset_codes = [
+            str(self.data.station_codes[int(item["station_index"])])
+            for item in all_results
+            if int(item["station_index"]) not in detected_indices
+        ]
+        self.pi2_status_var.set(
+            f"ULF onset contours created from {len(detected)}/{len(selected)} selected stations."
+        )
+        warning_parts = []
+        if no_onset_codes:
+            warning_parts.append(
+                "No sustained above-threshold onset was detected at: "
+                + ", ".join(no_onset_codes)
+            )
+        if starts_above:
+            warning_parts.append(
+                f"{starts_above} station(s) were already above threshold at the search-window start; "
+                "their true onset may precede the displayed time."
+            )
+        if failures:
+            warning_parts.append("Some stations failed:\n" + "\n".join(failures[:8]))
+        if warning_parts:
+            viewer.messagebox.showwarning("ULF onset contour notes", "\n\n".join(warning_parts))
+
     def show_wavelet_scalograms(self) -> None:
         """Create separate H, N, E and Z scalograms for each selected station."""
         if self.data is None:
@@ -5787,7 +7319,11 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
 
         failures = []
         selected = sorted(self.selected_station_indices)
+        self._begin_pulsation_processing()
         for number, station_index in enumerate(selected, start=1):
+            if self._pulsation_processing_cancelled():
+                self.pi2_status_var.set("Pulsation analysis stopped by user.")
+                return
             code = str(self.data.station_codes[station_index])
             self.pi2_status_var.set(
                 f"Computing H/N/E/Z wavelet scalograms for {code} "
@@ -5853,7 +7389,7 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
                 )
                 has_global_legend = self._shared_figure_legend(figure, axes)
                 figure.tight_layout(
-                    rect=(0, 0, 1, 0.86 if has_global_legend else 0.96)
+                    rect=(0, 0, 1, 0.90 if has_global_legend else 0.98)
                 )
                 self._new_figure_window(
                     f"Wavelet scalograms — {code}",
@@ -5895,7 +7431,11 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
 
         selected = sorted(self.selected_station_indices)
         failures = []
+        self._begin_pulsation_processing()
         for number, station_index in enumerate(selected, start=1):
+            if self._pulsation_processing_cancelled():
+                self.pi2_status_var.set("Pulsation analysis stopped by user.")
+                return
             code = str(self.data.station_codes[station_index])
             self.pi2_status_var.set(
                 f"Computing Pi bands for {code} ({number}/{len(selected)})…"
@@ -5921,7 +7461,10 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
                     component_artists[label].append(line)
                 axes[0].set_title("Magnetic perturbation components")
                 axes[0].set_ylabel("dB (nT)")
-                axes[0].legend(loc="upper right", ncol=3, fontsize=8)
+                axes[0].legend(
+                    loc="upper right", ncol=3,
+                    fontsize=axes[0].yaxis.label.get_size(),
+                )
                 axes[0].grid(True, alpha=0.25)
                 axes[0].tick_params(labelbottom=False)
                 for axis, (band_name, minimum_period, maximum_period) in zip(
@@ -5937,7 +7480,10 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
                                 linewidth=0.9, label=label
                             )[0]
                             component_artists[label].append(line)
-                        axis.legend(loc="upper right", ncol=3, fontsize=8)
+                        axis.legend(
+                            loc="upper right", ncol=3,
+                            fontsize=axis.yaxis.label.get_size(),
+                        )
                         axis.set_title(f"{band_name}: {resolution_note}")
                     except ValueError as exc:
                         axis.text(
@@ -5982,7 +7528,7 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
                 )
                 has_global_legend = self._shared_figure_legend(figure, axes)
                 figure.tight_layout(
-                    rect=(0, 0, 1, 0.86 if has_global_legend else 0.96)
+                    rect=(0, 0, 1, 0.90 if has_global_legend else 0.98)
                 )
                 self._new_figure_window(
                     f"Pi pulsation analysis — {code}",
@@ -6028,7 +7574,11 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
 
         selected = sorted(self.selected_station_indices)
         failures = []
+        self._begin_pulsation_processing()
         for number, station_index in enumerate(selected, start=1):
+            if self._pulsation_processing_cancelled():
+                self.pi2_status_var.set("Pulsation analysis stopped by user.")
+                return
             code = str(self.data.station_codes[station_index])
             self.pi2_status_var.set(
                 f"Computing PC bands for {code} ({number}/{len(selected)})…"
@@ -6057,7 +7607,10 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
                     component_artists[label].append(line)
                 axes[0].set_title("Magnetic perturbation components")
                 axes[0].set_ylabel("dB (nT)")
-                axes[0].legend(loc="upper right", ncol=3, fontsize=8)
+                axes[0].legend(
+                    loc="upper right", ncol=3,
+                    fontsize=axes[0].yaxis.label.get_size(),
+                )
                 axes[0].grid(True, alpha=0.25)
                 axes[0].tick_params(labelbottom=False)
                 for axis, (band_name, minimum_period, maximum_period) in zip(
@@ -6075,7 +7628,10 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
                                 label=label,
                             )[0]
                             component_artists[label].append(line)
-                        axis.legend(loc="upper right", ncol=3, fontsize=8)
+                        axis.legend(
+                            loc="upper right", ncol=3,
+                            fontsize=axis.yaxis.label.get_size(),
+                        )
                     except ValueError as exc:
                         axis.text(
                             0.5,
@@ -6198,7 +7754,11 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
         method_notes: list[str] = []
         failures: list[str] = []
         station_count = len(selected)
+        self._begin_pulsation_processing()
         for number, station_index in enumerate(selected, start=1):
+            if self._pulsation_processing_cancelled():
+                self.pi2_status_var.set("Pulsation analysis stopped by user.")
+                return
             code = str(self.data.station_codes[station_index])
             method_label = (
                 "Morlet Pc2-Pc5"
@@ -6630,19 +8190,7 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
         log_button_holder: dict[str, Any] = {}
 
         def update_title() -> None:
-            selected_names = []
-            if broad_var.get():
-                selected_names.append("Instantaneous 5–600 s broad-band")
-            if morlet_total_var.get():
-                selected_names.append("Morlet Pc2+Pc3+Pc4+Pc5")
-            selected_names.extend(
-                name for name, variable in pc_vars.items() if variable.get()
-            )
-            method_title = "Multi-station ULF power: " + (
-                ", ".join(selected_names) if selected_names else "no series selected"
-            )
             figure.suptitle(
-                f"{method_title}\n"
                 f"{self._format_gui_time(displayed_interval['start'])} to "
                 f"{self._format_gui_time(displayed_interval['end'])} UTC",
                 fontsize=13,
@@ -6735,8 +8283,9 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
             update_title()
             has_global_legend = self._shared_figure_legend(figure, axes)
             figure.tight_layout(
-                rect=(0, 0, 1, 0.85 if has_global_legend else 0.95)
+                rect=(0, 0, 1, 0.90 if has_global_legend else 0.98)
             )
+            self._align_time_series_ticks(figure)
             update_y_control_values()
             self._attach_time_value_cursor(canvas, axes)
             canvas.draw_idle()
@@ -6846,7 +8395,10 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
                         )
                     axis.set_yscale("linear")
                     axis.set_xlim(displayed_interval["start"], displayed_interval["end"])
-                    axis.legend(loc="upper right", fontsize=7, ncol=2)
+                    axis.legend(
+                        loc="upper right", ncol=2,
+                        fontsize=axis.yaxis.label.get_size(),
+                    )
                 else:
                     axis.text(
                         0.5, 0.5, record.get("error", "ULF calculation failed"),
@@ -6864,10 +8416,10 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
                 fontsize=12,
             )
             has_global_legend = self._shared_figure_legend(
-                comparison, comp_axes, fontsize=8
+                comparison, comp_axes
             )
             comparison.tight_layout(
-                rect=(0, 0, 1, 0.85 if has_global_legend else 0.95)
+                rect=(0, 0, 1, 0.90 if has_global_legend else 0.98)
             )
             self._new_figure_window(
                 "ULF method comparison",
@@ -7113,7 +8665,9 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
             f"({coordinate_name} {labels[0]}/{labels[1]})"
         )
         band_axis.grid(True, alpha=0.3)
-        band_axis.legend(loc="upper right", fontsize=8)
+        band_axis.legend(
+            loc="upper right", fontsize=band_axis.yaxis.label.get_size()
+        )
         band_axis.tick_params(labelbottom=False)
 
         morlet_axis.plot(
@@ -7144,7 +8698,10 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
             + (" + official reference" if reference is not None else "")
         )
         morlet_axis.grid(True, alpha=0.3)
-        morlet_axis.legend(loc="upper right", fontsize=7, ncol=3)
+        morlet_axis.legend(
+            loc="upper right", ncol=3,
+            fontsize=morlet_axis.yaxis.label.get_size(),
+        )
         morlet_axis.tick_params(labelbottom=False)
 
         mesh = self._draw_scalogram(
@@ -7752,7 +9309,11 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
         failures: dict[str, str] = {}
         warnings_by_station: dict[str, list[str]] = {}
         status_var = map_state["status_var"]
+        self._begin_pulsation_processing()
         for number, station_index in enumerate(selected, start=1):
+            if self._pulsation_processing_cancelled():
+                self.pi2_status_var.set("Pulsation analysis stopped by user.")
+                return
             code = str(self.data.station_codes[station_index])
             message = f"Analyzing {code} ({number}/{len(selected)})…"
             status_var.set(message)
@@ -8112,6 +9673,7 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
                 fontsize=8.5,
             )
             figure.tight_layout(rect=(0.0, 0.055, 1.0, 0.94))
+            self._align_utc_date_axes(figure)
         except Exception as exc:
             viewer.messagebox.showerror(
                 "Pi2 polarization figure", f"Could not create the figure:\n\n{exc}"
@@ -8176,6 +9738,10047 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
             window.destroy()
 
         window.protocol("WM_DELETE_WINDOW", close_window)
+
+
+class _OmniPanels(_GroundAnalysis):
+    """OMNI loading, solar controls, and time-series panels."""
+
+    OMNI_API_ROOT = (
+        "https://cdaweb.gsfc.nasa.gov/WS/cdasr/1/dataviews/"
+        "sp_phys/datasets"
+    )
+    OMNI_RESOLUTIONS = {
+        "1 minute": ("OMNI_HRO_1MIN", "hro_1min"),
+        "5 minutes": ("OMNI_HRO_5MIN", "hro_5min"),
+        "1 hour": ("OMNI2_H0_MRG1HR", "hourly"),
+    }
+    OMNI_PARAMETERS = {
+        "IMF Bx (GSE)": (("BX_GSE", "BX_GSM", "BX"), "nT"),
+        "IMF By (GSM)": (("BY_GSM", "BY_GSE", "BY"), "nT"),
+        "IMF Bz (GSM)": (("BZ_GSM", "BZ_GSE", "BZ"), "nT"),
+        "Solar-wind speed": (("flow_speed", "V", "Speed", "V_SW"), "km/s"),
+        "Proton density": (("proton_density", "N", "Density", "N_p"), "cm⁻³"),
+        "Dynamic pressure": (("Pressure", "flow_pressure", "P"), "nPa"),
+    }
+
+    def __init__(self, initial_file: Optional[str] = None) -> None:
+        self.omni_data: dict[str, Any] = {}
+        self.omni_files: list[Path] = []
+        self.solar_wind_window = None
+        self._omni_parameter_vars: dict[str, Any] = {}
+        self._omni_position_var = None
+        self._omni_start_date_var = None
+        self._omni_start_time_var = None
+        self._omni_end_date_var = None
+        self._omni_end_time_var = None
+        self._omni_folder_var = None
+        self._omni_resolution_var = None
+        self._omni_status_var = None
+        self._omni_preview_frame = None
+        self._omni_preview_canvas = None
+        self._manual_omni_vars: dict[str, Any] = {}
+        self._figure_canvases: dict[Any, Any] = {}
+        self._last_ulf_canvas = None
+        self.solar_wind_button = None
+        super().__init__(initial_file=initial_file)
+
+    def _build_interface(self) -> None:
+        super()._build_interface()
+        frame = self._find_label_frame(self.root, "Ground-level magnetic field data download query")
+        if frame is None:
+            return
+        # Make room immediately to the right of the inherited onset button.
+        onset = None
+        for widget in frame.winfo_children():
+            try:
+                text = str(widget.cget("text")).strip().lower()
+                textvariable = str(widget.cget("textvariable"))
+                if (
+                    textvariable == str(self.substorm_toggle_button_var)
+                    or text in {"mark substorm onset", "unmark substorm onset"}
+                ):
+                    onset = widget
+                    break
+            except Exception:
+                continue
+        if onset is None:
+            return
+        info = onset.grid_info()
+        row, column = int(info.get("row", 0)), int(info.get("column", 9))
+        loaded_label = None
+        for widget in frame.winfo_children():
+            grid = widget.grid_info()
+            if not grid or widget is onset:
+                continue
+            try:
+                if str(widget.cget("textvariable")) == str(self.loaded_file_var):
+                    loaded_label = widget
+            except Exception:
+                pass
+        if loaded_label is not None:
+            loaded_label.grid_configure(
+                row=row, column=column + 2, columnspan=1, sticky="ew", padx=4
+            )
+        frame.columnconfigure(column + 1, weight=0)
+        frame.columnconfigure(column + 2, weight=1)
+        self.solar_wind_button = viewer.ttk.Button(
+            frame, text="Solar Wind", command=self.open_solar_wind_window
+        )
+        self.solar_wind_button.grid(
+            row=row, column=column + 1, sticky="w", padx=4
+        )
+        self.solar_wind_button.lift()
+
+    def _main_interval_text(self) -> tuple[str, str, str, str]:
+        try:
+            return (
+                self._download_start_date_entry.get().strip(),
+                self._download_start_time_entry.get().strip(),
+                self._download_end_date_entry.get().strip(),
+                self._download_end_time_entry.get().strip(),
+            )
+        except Exception:
+            pass
+        return "", "", "", ""
+
+    def open_solar_wind_window(self) -> None:
+        if self.solar_wind_window is not None:
+            try:
+                if self.solar_wind_window.winfo_exists():
+                    self.solar_wind_window.deiconify(); self.solar_wind_window.lift()
+                    return
+            except Exception:
+                pass
+        tk, ttk = viewer.tk, viewer.ttk
+        window = tk.Toplevel(self.root)
+        window.title("Solar Wind — CDAWeb OMNI")
+        window.geometry("1100x850")
+        window.minsize(880, 650)
+        self.solar_wind_window = window
+        start_date, start_time, end_date, end_time = self._main_interval_text()
+        self._omni_start_date_var = tk.StringVar(value=start_date)
+        self._omni_start_time_var = tk.StringVar(value=start_time)
+        self._omni_end_date_var = tk.StringVar(value=end_date)
+        self._omni_end_time_var = tk.StringVar(value=end_time)
+        self._omni_folder_var = tk.StringVar(
+            value=str(_APPLICATION_ROOT / "solar_wind_data")
+        )
+        self._omni_position_var = tk.StringVar(value="bottom")
+        self._omni_resolution_var = tk.StringVar(value="1 minute")
+        self._omni_status_var = tk.StringVar(value="No OMNI file loaded.")
+
+        times = ttk.LabelFrame(window, text="Time interval (UTC)", padding=8)
+        times.pack(fill=tk.X, padx=8, pady=(8, 4))
+        ttk.Label(times, text="Start date").grid(row=0, column=0, sticky="w")
+        ttk.Entry(times, textvariable=self._omni_start_date_var, width=12).grid(row=0, column=1, padx=(5, 12))
+        ttk.Label(times, text="Start time").grid(row=0, column=2, sticky="w")
+        ttk.Entry(times, textvariable=self._omni_start_time_var, width=10).grid(row=0, column=3, padx=(5, 12))
+        ttk.Label(times, text="End date").grid(row=0, column=4, sticky="w")
+        ttk.Entry(times, textvariable=self._omni_end_date_var, width=12).grid(row=0, column=5, padx=(5, 12))
+        ttk.Label(times, text="End time").grid(row=0, column=6, sticky="w")
+        ttk.Entry(times, textvariable=self._omni_end_time_var, width=10).grid(row=0, column=7, padx=5)
+        ttk.Label(times, text="Format: YYYY-MM-DD, HH:MM[:SS]").grid(row=1, column=0, columnspan=8, sticky="w", pady=(4, 0))
+
+        folder = ttk.LabelFrame(window, text="Local OMNI folder", padding=8)
+        folder.pack(fill=tk.X, padx=8, pady=4)
+        folder.columnconfigure(0, weight=1)
+        ttk.Entry(folder, textvariable=self._omni_folder_var).grid(row=0, column=0, sticky="ew")
+        ttk.Button(folder, text="Browse…", command=self._choose_omni_folder).grid(row=0, column=1, padx=(6, 0))
+
+        actions = ttk.Frame(window, padding=(8, 5))
+        actions.pack(fill=tk.X)
+        ttk.Label(actions, text="Resolution").pack(side=tk.LEFT, padx=(0, 5))
+        ttk.Combobox(
+            actions,
+            textvariable=self._omni_resolution_var,
+            values=tuple(self.OMNI_RESOLUTIONS),
+            state="readonly",
+            width=12,
+        ).pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Button(actions, text="Download OMNI", command=self.download_omni).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(actions, text="Open existing OMNI", command=self.open_existing_omni).pack(side=tk.LEFT)
+
+        choices = ttk.LabelFrame(window, text="Solar-wind subplots", padding=8)
+        choices.pack(fill=tk.X, padx=8, pady=4)
+        self._omni_parameter_vars = {}
+        for row, name in enumerate(self.OMNI_PARAMETERS):
+            variable = tk.BooleanVar(value=name in {"IMF Bz (GSM)", "Dynamic pressure"})
+            self._omni_parameter_vars[name] = variable
+            ttk.Checkbutton(
+                choices,
+                text=name,
+                variable=variable,
+                command=self._refresh_solar_wind_preview,
+            ).grid(row=row, column=0, sticky="w", pady=2)
+        position = ttk.LabelFrame(choices, text="Place selected subplots", padding=6)
+        position.grid(row=0, column=1, rowspan=6, sticky="nw", padx=(35, 0))
+        ttk.Radiobutton(position, text="Top", value="top", variable=self._omni_position_var).pack(anchor="w")
+        ttk.Radiobutton(position, text="Bottom", value="bottom", variable=self._omni_position_var).pack(anchor="w")
+        ttk.Label(window, textvariable=self._omni_status_var, padding=8, wraplength=720).pack(fill=tk.X)
+        self._omni_preview_frame = ttk.LabelFrame(
+            window, text="Selected OMNI time series", padding=4
+        )
+        self._omni_preview_frame.pack(
+            fill=tk.BOTH, expand=True, padx=8, pady=(0, 8)
+        )
+        ttk.Label(
+            self._omni_preview_frame,
+            text="Download or open an OMNI CDF file to display the selected parameters.",
+            padding=20,
+        ).pack(anchor="center")
+
+        def close() -> None:
+            self.solar_wind_window = None
+            self._omni_preview_frame = None
+            self._omni_preview_canvas = None
+            window.destroy()
+        window.protocol("WM_DELETE_WINDOW", close)
+        if self.omni_data:
+            self._refresh_solar_wind_preview()
+
+    def _choose_omni_folder(self) -> None:
+        folder = viewer.filedialog.askdirectory(title="Select local OMNI folder")
+        if folder:
+            self._omni_folder_var.set(folder)
+
+    def _solar_interval(self) -> tuple[datetime, datetime]:
+        variables = (
+            self._omni_start_date_var, self._omni_start_time_var,
+            self._omni_end_date_var, self._omni_end_time_var,
+        )
+        if any(variable is None for variable in variables):
+            raise ValueError("Open Solar Wind and specify a time interval first.")
+        fields = [variable.get().strip() for variable in variables]
+        if not all(fields):
+            raise ValueError("Specify start/end dates and times in the Solar Wind window.")
+        start_text, end_text = f"{fields[0]} {fields[1]}", f"{fields[2]} {fields[3]}"
+        start = self._parse_gui_datetime(start_text, "OMNI start")
+        end = self._parse_gui_datetime(end_text, "OMNI end")
+        if end <= start:
+            raise ValueError("OMNI end time must be later than OMNI start time.")
+        return start, end
+
+    @staticmethod
+    def _omni_api_intervals(start: datetime, end: datetime):
+        """Split requests below CDAWeb's 200-day original-file limit."""
+        current = start
+        while current < end:
+            stop = min(end, current + timedelta(days=199))
+            yield current, stop
+            current = stop
+
+    def download_omni(self) -> None:
+        try:
+            start, end = self._solar_interval()
+            folder = Path(self._omni_folder_var.get()).expanduser().resolve()
+            folder.mkdir(parents=True, exist_ok=True)
+            resolution = self._omni_resolution_var.get().strip()
+            dataset, local_subfolder = self.OMNI_RESOLUTIONS[resolution]
+        except Exception as exc:
+            viewer.messagebox.showerror("Download OMNI", str(exc)); return
+        self._omni_status_var.set(f"Locating CDAWeb {resolution} OMNI files…")
+
+        def worker() -> None:
+            try:
+                import requests
+                urls: dict[str, dict[str, Any]] = {}
+                for query_start, query_end in self._omni_api_intervals(start, end):
+                    interval = (
+                        f"{query_start:%Y%m%dT%H%M%SZ},"
+                        f"{query_end:%Y%m%dT%H%M%SZ}"
+                    )
+                    api_url = f"{self.OMNI_API_ROOT}/{dataset}/orig_data/{interval}/"
+                    response = requests.get(
+                        api_url,
+                        headers={"Accept": "application/json"},
+                        timeout=90,
+                    )
+                    response.raise_for_status()
+                    payload = response.json()
+                    descriptions = payload.get("FileDescription", [])
+                    if isinstance(descriptions, dict):
+                        descriptions = [descriptions]
+                    for description in descriptions:
+                        url = str(description.get("Name", "")).strip()
+                        if url.lower().endswith(".cdf"):
+                            urls[url] = description
+                if not urls:
+                    raise RuntimeError(
+                        f"CDAWeb returned no {resolution} OMNI files for the "
+                        "requested interval. Check that the dates fall within "
+                        "the dataset's available coverage."
+                    )
+
+                files = []
+                for url in sorted(urls):
+                    name = Path(urllib.parse.urlparse(url).path).name
+                    year_match = next(
+                        (part for part in Path(urllib.parse.urlparse(url).path).parts
+                         if len(part) == 4 and part.isdigit()),
+                        str(start.year),
+                    )
+                    target = folder / local_subfolder / year_match / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    expected_size = int(urls[url].get("Length", 0) or 0)
+                    if (
+                        not target.exists()
+                        or target.stat().st_size == 0
+                        or (expected_size and target.stat().st_size != expected_size)
+                    ):
+                        file_response = requests.get(url, timeout=240)
+                        file_response.raise_for_status()
+                        target.write_bytes(file_response.content)
+                    files.append(target)
+                data = self._read_omni_files(files, start, end)
+                self.root.after(
+                    0,
+                    lambda: self._finish_omni_load(
+                        files, data, f"Downloaded {resolution}"
+                    ),
+                )
+            except Exception as exc:
+                self.root.after(0, lambda message=str(exc): self._omni_failed(message))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def open_existing_omni(self) -> None:
+        filenames = viewer.filedialog.askopenfilenames(
+            title="Open existing CDAWeb OMNI CDF file(s)",
+            filetypes=[("CDF files", "*.cdf"), ("All files", "*")],
+        )
+        if not filenames:
+            return
+        try:
+            start, end = self._solar_interval()
+            files = [Path(name).resolve() for name in filenames]
+            data = self._read_omni_files(files, start, end)
+            self._finish_omni_load(files, data, "Opened")
+        except Exception as exc:
+            viewer.messagebox.showerror("Open existing OMNI", str(exc))
+
+    @staticmethod
+    def _cdf_variables(cdf) -> list[str]:
+        info = cdf.cdf_info()
+        if isinstance(info, dict):
+            return list(info.get("zVariables", [])) + list(info.get("rVariables", []))
+        return list(getattr(info, "zVariables", [])) + list(getattr(info, "rVariables", []))
+
+    @classmethod
+    def _read_omni_files(cls, files, start=None, end=None) -> dict[str, Any]:
+        import cdflib
+        time_parts: list[np.ndarray] = []
+        value_parts = {name: [] for name in cls.OMNI_PARAMETERS}
+        for filename in files:
+            cdf = cdflib.CDF(str(filename))
+            try:
+                variables = cls._cdf_variables(cdf)
+                lookup = {name.lower(): name for name in variables}
+                epoch_name = next((lookup[key] for key in ("epoch", "epoch1", "time") if key in lookup), None)
+                if epoch_name is None:
+                    raise ValueError(f"{filename.name} has no Epoch variable.")
+                times = np.asarray(cdflib.cdfepoch.to_datetime(cdf.varget(epoch_name)), dtype="datetime64[ns]")
+                time_parts.append(times)
+                for label, (aliases, _unit) in cls.OMNI_PARAMETERS.items():
+                    variable = next((lookup[a.lower()] for a in aliases if a.lower() in lookup), None)
+                    if variable is None:
+                        value_parts[label].append(np.full(len(times), np.nan))
+                        continue
+                    values = np.asarray(cdf.varget(variable), dtype=float).squeeze()
+                    if values.ndim != 1 or len(values) != len(times):
+                        values = np.full(len(times), np.nan)
+                    attributes = cdf.varattsget(variable)
+                    fill = attributes.get("FILLVAL") if isinstance(attributes, dict) else None
+                    if fill is not None:
+                        try:
+                            values[np.isclose(values, float(np.asarray(fill).squeeze()))] = np.nan
+                        except (TypeError, ValueError):
+                            pass
+                    values[(np.abs(values) >= 1e30) | (values <= -1e4)] = np.nan
+                    value_parts[label].append(values)
+            finally:
+                close = getattr(cdf, "close", None)
+                if callable(close):
+                    close()
+        if not time_parts:
+            raise ValueError("No OMNI samples were read.")
+        times = np.concatenate(time_parts)
+        values = {name: np.concatenate(parts) for name, parts in value_parts.items()}
+        order = np.argsort(times)
+        times = times[order]
+        mask = np.ones(len(times), dtype=bool)
+        if start is not None: mask &= times >= np.datetime64(start, "ns")
+        if end is not None: mask &= times <= np.datetime64(end, "ns")
+        if not np.any(mask):
+            raise ValueError("The OMNI file(s) contain no samples in the requested interval.")
+        result: dict[str, Any] = {"times": times[mask]}
+        result.update({name: series[order][mask] for name, series in values.items()})
+        return result
+
+    def _finish_omni_load(self, files, data, verb: str) -> None:
+        self.omni_files = list(files)
+        self.omni_data = data
+        if self._omni_status_var is not None:
+            self._omni_status_var.set(
+                f"{verb} {len(files)} file(s); loaded {len(data['times']):,} samples."
+            )
+        self._refresh_solar_wind_preview()
+
+    def _omni_failed(self, message: str) -> None:
+        if self._omni_status_var is not None: self._omni_status_var.set("OMNI load failed.")
+        viewer.messagebox.showerror("OMNI solar wind", message)
+
+    def _selected_omni_parameters(self) -> list[str]:
+        return [name for name, variable in self._omni_parameter_vars.items() if variable.get()]
+
+    def _selected_omni_groups(
+        self, selected_names: Optional[list[str]] = None
+    ) -> list[tuple[str, list[str]]]:
+        """Return the requested fixed-format OMNI panel groups."""
+        selected = set(
+            self._selected_omni_parameters()
+            if selected_names is None else selected_names
+        )
+        groups = []
+        magnetic = [
+            name for name in ("IMF Bx (GSE)", "IMF By (GSM)", "IMF Bz (GSM)")
+            if name in selected
+        ]
+        plasma = [
+            name for name in ("Proton density", "Solar-wind speed")
+            if name in selected
+        ]
+        pressure = ["Dynamic pressure"] if "Dynamic pressure" in selected else []
+        if magnetic:
+            groups.append(("magnetic", magnetic))
+        if plasma:
+            groups.append(("plasma", plasma))
+        if pressure:
+            groups.append(("pressure", pressure))
+        return groups
+
+    def _draw_omni_group(self, axis, group: str, names: list[str]) -> list[Any]:
+        """Draw one standardized OMNI group and return all axes it uses."""
+        times = np.asarray(self.omni_data["times"])
+        axis.grid(True, alpha=0.25)
+        if group == "magnetic":
+            colors = {
+                "IMF Bx (GSE)": "#1f77b4",
+                "IMF By (GSM)": "#ff7f0e",
+                "IMF Bz (GSM)": "#2ca02c",
+            }
+            short = {
+                "IMF Bx (GSE)": "Bx GSE",
+                "IMF By (GSM)": "By GSM",
+                "IMF Bz (GSM)": "Bz GSM",
+            }
+            for name in names:
+                axis.plot(
+                    times, self.omni_data[name], color=colors[name],
+                    linewidth=0.9, label=short[name],
+                )
+            axis.set_ylabel("IMF (nT)")
+            axis.legend(loc="upper right", ncol=len(names), fontsize=8)
+            return [axis]
+
+        if group == "plasma":
+            density_selected = "Proton density" in names
+            speed_selected = "Solar-wind speed" in names
+            if density_selected:
+                axis.plot(
+                    times, self.omni_data["Proton density"],
+                    color="#9467bd", linewidth=0.9, label="Density",
+                )
+                axis.set_ylabel("Density (cm⁻³)", color="#9467bd")
+                axis.tick_params(axis="y", labelcolor="#9467bd")
+            if speed_selected and density_selected:
+                speed_axis = axis.twinx()
+                speed_axis.plot(
+                    times, self.omni_data["Solar-wind speed"],
+                    color="#d62728", linewidth=0.9, label="Speed",
+                )
+                speed_axis.set_ylabel("Speed (km/s)", color="#d62728")
+                speed_axis.tick_params(axis="y", labelcolor="#d62728")
+                return [axis, speed_axis]
+            if speed_selected:
+                axis.plot(
+                    times, self.omni_data["Solar-wind speed"],
+                    color="#d62728", linewidth=0.9, label="Speed",
+                )
+                axis.set_ylabel("Speed (km/s)", color="#d62728")
+                axis.tick_params(axis="y", labelcolor="#d62728")
+            return [axis]
+
+        axis.plot(
+            times, self.omni_data["Dynamic pressure"],
+            color="#6a3d9a", linewidth=0.9, label="Dynamic pressure",
+        )
+        axis.set_ylabel("Pressure (nPa)")
+        return [axis]
+
+    def _refresh_solar_wind_preview(self) -> None:
+        """Render selected OMNI series inside the downloader/plotter window."""
+        frame = self._omni_preview_frame
+        if frame is None:
+            return
+        try:
+            if not frame.winfo_exists():
+                return
+        except Exception:
+            return
+        for widget in frame.winfo_children():
+            widget.destroy()
+        groups = self._selected_omni_groups()
+        if not self.omni_data:
+            viewer.ttk.Label(
+                frame,
+                text="Download or open an OMNI CDF file to display the selected parameters.",
+                padding=20,
+            ).pack(anchor="center")
+            return
+        if not groups:
+            viewer.ttk.Label(
+                frame, text="Select one or more OMNI parameters to plot.", padding=20
+            ).pack(anchor="center")
+            return
+
+        figure = Figure(figsize=(10.5, max(3.0, 2.0 * len(groups))), dpi=100)
+        primary_axes = [figure.add_subplot(len(groups), 1, 1)]
+        primary_axes.extend(
+            figure.add_subplot(len(groups), 1, row, sharex=primary_axes[0])
+            for row in range(2, len(groups) + 1)
+        )
+        cursor_axes = []
+        for index, (axis, (group, names)) in enumerate(zip(primary_axes, groups)):
+            cursor_axes.extend(self._draw_omni_group(axis, group, names))
+            if index != len(primary_axes) - 1:
+                axis.tick_params(labelbottom=False)
+        primary_axes[-1].set_xlabel("UTC (HH:MM)")
+        self._configure_time_axis(primary_axes[-1])
+        times = np.asarray(self.omni_data["times"])
+        primary_axes[-1].set_xlim(times[0], times[-1])
+        figure.tight_layout()
+
+        canvas = FigureCanvasTkAgg(figure, master=frame)
+        canvas.get_tk_widget().pack(fill=viewer.tk.BOTH, expand=True)
+        toolbar = NavigationToolbar2Tk(canvas, frame, pack_toolbar=False)
+        toolbar.update()
+        toolbar.pack(fill=viewer.tk.X)
+        super()._attach_time_value_cursor(canvas, cursor_axes)
+        self._align_time_series_ticks(figure)
+        canvas.draw()
+        self._omni_preview_canvas = canvas
+
+    OMNI_CONTROL_LABELS = {
+        "IMF Bx (GSE)": "IMF Bx",
+        "IMF By (GSM)": "IMF By",
+        "IMF Bz (GSM)": "IMF Bz",
+        "Solar-wind speed": "Vsw",
+        "Proton density": "nsw",
+        "Dynamic pressure": "Pdyn",
+    }
+
+    @staticmethod
+    def _variables_selected(variables: dict[str, Any]) -> list[str]:
+        return [name for name, variable in variables.items() if variable.get()]
+
+    def _new_omni_control_variables(self) -> dict[str, Any]:
+        return {
+            name: viewer.tk.BooleanVar(value=False)
+            for name in self.OMNI_PARAMETERS
+        }
+
+    def _validate_omni_selection(
+        self, variables: dict[str, Any], changed_variable=None, parent=None
+    ) -> bool:
+        if self.omni_data or not self._variables_selected(variables):
+            return True
+        if changed_variable is not None:
+            changed_variable.set(False)
+        viewer.messagebox.showinfo(
+            "Solar wind data required",
+            "First use the Solar Wind button in the main interface to download "
+            "or open OMNI data, then select the desired solar-wind parameter.",
+            parent=parent,
+        )
+        return False
+
+    def _make_omni_controls(
+        self,
+        parent,
+        variables: dict[str, Any],
+        callback,
+        include_position: bool = False,
+        position_var=None,
+        horizontal: bool = False,
+    ) -> None:
+        for name, variable in variables.items():
+            command = lambda var=variable: callback(var)
+            check = viewer.ttk.Checkbutton(
+                parent,
+                text=self.OMNI_CONTROL_LABELS[name],
+                variable=variable,
+                command=command,
+            )
+            if horizontal:
+                check.pack(side=viewer.tk.LEFT, padx=(4, 0))
+            else:
+                check.pack(anchor="w")
+        if include_position:
+            viewer.ttk.Separator(parent, orient=viewer.tk.HORIZONTAL).pack(
+                fill=viewer.tk.X, pady=(5, 3)
+            )
+            viewer.ttk.Label(parent, text="OMNI plot placement").pack(anchor="w")
+            for text, value in (("Top", "top"), ("Bottom", "bottom")):
+                viewer.ttk.Radiobutton(
+                    parent, text=text, value=value, variable=position_var,
+                    command=lambda: callback(None),
+                ).pack(anchor="w")
+
+    def _configure_figure_omni(
+        self, figure, canvas, base_axes, variables, position_var
+    ) -> None:
+        base_axes = [axis for axis in base_axes if axis in figure.axes]
+        if not base_axes:
+            return
+        original_axes = list(figure.axes)
+        figure._exploremag_omni_config = {
+            "canvas": canvas,
+            "base_axes": base_axes,
+            "original_axes": original_axes,
+            "original_positions": {
+                axis: axis.get_position().frozen() for axis in original_axes
+            },
+            "variables": variables,
+            "position_var": position_var,
+            "solar_axes": [],
+        }
+
+    def _apply_figure_omni(self, figure, redraw: bool = True) -> list[Any]:
+        config = getattr(figure, "_exploremag_omni_config", None)
+        if not config:
+            return []
+        for axis in list(config["solar_axes"]):
+            try:
+                axis.remove()
+            except (KeyError, ValueError):
+                pass
+        config["solar_axes"] = []
+        for axis, box in config["original_positions"].items():
+            if axis in figure.axes:
+                axis.set_position(box)
+
+        base_axes = [axis for axis in config["base_axes"] if axis in figure.axes]
+        selected = self._variables_selected(config["variables"])
+        groups = self._selected_omni_groups(selected)
+        if not groups or not self.omni_data or not base_axes:
+            for index, axis in enumerate(base_axes):
+                axis.tick_params(labelbottom=index == len(base_axes) - 1)
+            if redraw:
+                config["canvas"].draw_idle()
+            return []
+
+        original_axes = [axis for axis in config["original_axes"] if axis in figure.axes]
+        boxes = [config["original_positions"][axis] for axis in base_axes]
+        left, right = min(box.x0 for box in boxes), max(box.x1 for box in boxes)
+        bottom, top = min(box.y0 for box in boxes), max(box.y1 for box in boxes)
+        span = top - bottom
+        solar_span = min(span * 0.50, 0.135 * len(groups))
+        gap = 0.014
+        scale = (span - solar_span - gap) / span
+        position = config["position_var"].get()
+        shift = 0.0 if position == "top" else solar_span + gap
+        for axis in original_axes:
+            box = config["original_positions"][axis]
+            axis.set_position(
+                [box.x0, bottom + shift + (box.y0 - bottom) * scale,
+                 box.width, box.height * scale]
+            )
+        solar_bottom = bottom + span * scale + gap if position == "top" else bottom
+        height = solar_span / len(groups)
+        solar_axes = []
+        primary_axes = []
+        for index, (group, names) in enumerate(groups):
+            y = solar_bottom + solar_span - (index + 1) * height
+            axis = figure.add_axes(
+                [left, y, right - left, height * 0.86], sharex=base_axes[0]
+            )
+            primary_axes.append(axis)
+            solar_axes.extend(self._draw_omni_group(axis, group, names))
+            axis.tick_params(labelbottom=False)
+        if position == "bottom":
+            for axis in base_axes:
+                axis.tick_params(labelbottom=False)
+            primary_axes[-1].tick_params(labelbottom=True)
+            primary_axes[-1].set_xlabel("UTC (HH:MM)")
+            self._configure_time_axis(primary_axes[-1])
+        else:
+            for index, axis in enumerate(base_axes):
+                axis.tick_params(labelbottom=index == len(base_axes) - 1)
+        config["solar_axes"] = solar_axes
+        if redraw:
+            super()._attach_time_value_cursor(
+                config["canvas"], base_axes + solar_axes
+            )
+            config["canvas"].draw_idle()
+        return solar_axes
+
+    def _attach_time_value_cursor(self, canvas, axes, *args, **kwargs):
+        """Track canvases, but add OMNI only when that window's controls request it."""
+        axes = list(axes)
+        self._figure_canvases[canvas.figure] = canvas
+        labels = " ".join(str(axis.get_ylabel()).lower() for axis in axes)
+        if "ulf power" in labels:
+            self._last_ulf_canvas = canvas
+        solar_axes = self._apply_figure_omni(canvas.figure, redraw=False)
+        return super()._attach_time_value_cursor(
+            canvas, axes + solar_axes, *args, **kwargs
+        )
+
+    def show_manual_stackplot(self) -> None:
+        existed = (
+            self.manual_stack_window is not None
+            and self.manual_stack_window.winfo_exists()
+        )
+        super().show_manual_stackplot()
+        if existed or self.manual_stack_window is None:
+            return
+        top = next(
+            (child for child in self.manual_stack_window.winfo_children()
+             if str(child.winfo_class()) in {"TFrame", "Frame"}),
+            None,
+        )
+        if top is None:
+            return
+        self._manual_omni_vars = self._new_omni_control_variables()
+
+        def changed(variable) -> None:
+            if self._validate_omni_selection(
+                self._manual_omni_vars, variable, self.manual_stack_window
+            ):
+                self._rebuild_manual_stackplot()
+
+        self._make_omni_controls(
+            top, self._manual_omni_vars, changed, horizontal=True
+        )
+
+    def _rebuild_manual_stackplot(self) -> None:
+        super()._rebuild_manual_stackplot()
+        if self.manual_stack_figure is None or self.manual_stack_canvas is None:
+            return
+        selected = self._variables_selected(self._manual_omni_vars)
+        if not selected or not self.omni_data:
+            return
+        position = viewer.tk.StringVar(value="top")
+        self._configure_figure_omni(
+            self.manual_stack_figure,
+            self.manual_stack_canvas,
+            list(self._manual_stack_axes),
+            self._manual_omni_vars,
+            position,
+        )
+        solar = self._apply_figure_omni(self.manual_stack_figure, redraw=False)
+        super()._attach_time_value_cursor(
+            self.manual_stack_canvas, list(self._manual_stack_axes) + solar
+        )
+        self.manual_stack_canvas.draw_idle()
+
+    def _align_pulsation_scalogram(self, figure, base_axes) -> None:
+        if len(base_axes) < 2:
+            return
+        reference = base_axes[0].get_position()
+        scalogram = base_axes[-1]
+        scalar_box = scalogram.get_position()
+        scalogram.set_position(
+            [reference.x0, scalar_box.y0, reference.width, scalar_box.height]
+        )
+        for axis in figure.axes:
+            if axis in base_axes:
+                continue
+            label = str(axis.get_ylabel()).lower()
+            if "wavelet power" in label:
+                axis.set_position(
+                    [reference.x1 + 0.012, scalar_box.y0, 0.014, scalar_box.height]
+                )
+
+    def _manual_index_region_text(self) -> str:
+        """Return the geographic bounds used by manual-index construction."""
+        try:
+            lat_lo, lat_hi = sorted((
+                float(self.stack_lat_min_var.get()),
+                float(self.stack_lat_max_var.get()),
+            ))
+            lon_west = float(viewer.normalize_longitude(
+                float(self.stack_lon_west_var.get())
+            ))
+            lon_east = float(viewer.normalize_longitude(
+                float(self.stack_lon_east_var.get())
+            ))
+        except (AttributeError, TypeError, ValueError):
+            if self.data is None:
+                return ""
+            lats = np.asarray(self.data.glat, dtype=float)
+            lons = np.asarray(
+                viewer.normalize_longitude(self.data.glon), dtype=float
+            )
+            finite = np.isfinite(lats) & np.isfinite(lons)
+            if not np.any(finite):
+                return ""
+            lat_lo = float(np.nanmin(lats[finite]))
+            lat_hi = float(np.nanmax(lats[finite]))
+            center, relative, _ = viewer.choose_longitude_window(lons[finite])
+            lon_west = float(viewer.normalize_longitude(
+                center + np.nanmin(relative)
+            ))
+            lon_east = float(viewer.normalize_longitude(
+                center + np.nanmax(relative)
+            ))
+        crossing = " (crosses ±180°)" if lon_west > lon_east else ""
+        return (
+            f"Geographic region used: latitude {lat_lo:g}° to {lat_hi:g}°; "
+            f"longitude {lon_west:g}° to {lon_east:g}°{crossing}"
+        )
+
+    def _new_figure_window(self, title, figure, default_filename, **kwargs) -> None:
+        base_axes = list(kwargs.get("cursor_axes") or self._time_series_axes(figure))
+        lower_title = title.lower()
+        if lower_title == "manual regional index":
+            region_text = self._manual_index_region_text()
+            if region_text:
+                figure.text(
+                    0.5, 0.945, region_text,
+                    ha="center", va="top", fontsize=9, color="#333333",
+                )
+        supported = (
+            "wavelet scalogram" in lower_title
+            or "pi pulsation" in lower_title
+            or "pc pulsation" in lower_title
+        )
+        if "pi pulsation" in lower_title or "pc pulsation" in lower_title:
+            self._align_pulsation_scalogram(figure, base_axes)
+        super()._new_figure_window(title, figure, default_filename, **kwargs)
+        if not supported or not self._plot_windows:
+            return
+        window = self._plot_windows[-1]
+        canvas = self._figure_canvases.get(figure)
+        if canvas is None:
+            return
+        if "pi pulsation" in lower_title or "pc pulsation" in lower_title:
+            # The inherited shared-legend adjustment can reapply the original
+            # GridSpec widths, so enforce full alignment once more afterward.
+            self._align_pulsation_scalogram(figure, base_axes)
+            canvas.draw_idle()
+        variables = self._new_omni_control_variables()
+        position = viewer.tk.StringVar(value="top")
+        children = window.winfo_children()
+        container = next(
+            (child for child in children
+             if str(child.winfo_class()) in {"TFrame", "Frame"}
+             and child is not children[0]),
+            None,
+        )
+        controls = viewer.ttk.LabelFrame(
+            window, text="Solar wind (OMNI)", padding=(6, 4)
+        )
+        if container is not None:
+            controls.pack(fill=viewer.tk.X, padx=5, pady=(0, 5), before=container)
+        else:
+            controls.pack(fill=viewer.tk.X, padx=5, pady=(0, 5))
+
+        def changed(variable) -> None:
+            if self._validate_omni_selection(variables, variable, window):
+                self._apply_figure_omni(figure)
+
+        self._make_omni_controls(
+            controls, variables, changed, horizontal=True
+        )
+        self._configure_figure_omni(
+            figure, canvas, base_axes, variables, position
+        )
+
+    def plot_multi_station_ulf_power(self, *args, **kwargs) -> None:
+        self._last_ulf_canvas = None
+        super().plot_multi_station_ulf_power(*args, **kwargs)
+        canvas = self._last_ulf_canvas
+        if canvas is None or not self._plot_windows:
+            return
+        window = self._plot_windows[-1]
+        method_frame = self._find_label_frame(window, "Power shown in all subplots")
+        if method_frame is None:
+            return
+        parent = method_frame.master
+        rows = [
+            int(child.grid_info().get("row", -1))
+            for child in parent.winfo_children() if child.grid_info()
+        ]
+        solar_frame = viewer.ttk.LabelFrame(
+            parent, text="Solar wind", padding=4
+        )
+        solar_frame.grid(
+            row=max(rows, default=0) + 1, column=0, columnspan=5,
+            sticky="ew", padx=2, pady=(0, 6),
+        )
+        variables = self._new_omni_control_variables()
+        position = viewer.tk.StringVar(value="bottom")
+        base_axes = [axis for axis in canvas.figure.axes if "ulf power" in str(axis.get_ylabel()).lower()]
+
+        def changed(variable) -> None:
+            if self._validate_omni_selection(variables, variable, window):
+                self._apply_figure_omni(canvas.figure)
+
+        self._make_omni_controls(
+            solar_frame, variables, changed,
+            include_position=True, position_var=position,
+        )
+        self._configure_figure_omni(
+            canvas.figure, canvas, base_axes, variables, position
+        )
+
+
+class _SpacecraftData(_OmniPanels):
+    """Mission-native spacecraft loading and propagation."""
+
+    SOLAR_SOURCES = ("OMNI (bow-shock propagated)", "ACE (propagate)", "Wind (propagate)")
+    SOURCE_DATASETS = {
+        "ACE (propagate)": {
+            "token": "ace",
+            "mfi": "AC_H0_MFI",
+            "mfi_parameters": "BGSEc,BGSM",
+            "plasma": "AC_H0_SWE",
+            "plasma_parameters": "Np,Vp,SC_pos_GSE",
+            "mfi_gse": "BGSEc",
+            "position": "SC_pos_GSE",
+            "speed": "Vp",
+            "density": "Np",
+        },
+        "Wind (propagate)": {
+            "token": "wind",
+            "mfi": "WI_H0_MFI@0",
+            "mfi_parameters": "BGSM,BGSE",
+            "plasma": "WI_K0_SWE",
+            "plasma_parameters": "SC_pos_gse,V_GSE,Np",
+            "mfi_gse": "BGSE",
+            "position": "SC_pos_gse",
+            "speed": "V_GSE",
+            "density": "Np",
+        },
+    }
+    RESOLUTION_SECONDS = {"1 minute": 60, "5 minutes": 300, "1 hour": 3600}
+    HAPI_DATA_URL = "https://cdaweb.gsfc.nasa.gov/hapi/data"
+    EARTH_RADIUS_KM = 6378.137
+    BOW_SHOCK_NOSE_RE = 15.0
+
+    def __init__(self, initial_file: Optional[str] = None) -> None:
+        self._solar_source_var = None
+        super().__init__(initial_file=initial_file)
+
+    def open_solar_wind_window(self) -> None:
+        existed = self.solar_wind_window is not None
+        super().open_solar_wind_window()
+        if existed or self.solar_wind_window is None:
+            return
+        tk, ttk = viewer.tk, viewer.ttk
+        self.solar_wind_window.title("Solar Wind — CDAWeb OMNI / ACE / Wind")
+        self._solar_source_var = tk.StringVar(value=self.SOLAR_SOURCES[0])
+        actions = None
+        stack = list(self.solar_wind_window.winfo_children())
+        while stack:
+            widget = stack.pop()
+            try:
+                children = widget.winfo_children()
+            except Exception:
+                children = []
+            if any(
+                str(getattr(child, "cget", lambda _key: "")("text")).strip()
+                == "Resolution"
+                for child in children
+            ):
+                actions = widget
+                break
+            stack.extend(children)
+        if actions is None:
+            return
+        ttk.Label(actions, text="Data source").pack(side=tk.LEFT, padx=(16, 5))
+        ttk.Combobox(
+            actions,
+            textvariable=self._solar_source_var,
+            values=self.SOLAR_SOURCES,
+            state="readonly",
+            width=25,
+        ).pack(side=tk.LEFT)
+        self._omni_status_var.set(
+            "OMNI is officially bow-shock propagated. ACE/Wind selections use "
+            "v8 ballistic GSE-X propagation to a nominal 15 Re bow-shock nose."
+        )
+
+    def download_omni(self) -> None:
+        source = (
+            self._solar_source_var.get()
+            if self._solar_source_var is not None else self.SOLAR_SOURCES[0]
+        )
+        if source == self.SOLAR_SOURCES[0]:
+            super().download_omni()
+            return
+        self._download_and_propagate_spacecraft(source)
+
+    @staticmethod
+    def _hapi_array(payload: dict[str, Any], name: str) -> np.ndarray:
+        parameters = payload.get("parameters", [])
+        names = [str(item.get("name", "")) for item in parameters]
+        try:
+            index = names.index(name)
+        except ValueError as exc:
+            raise ValueError(f"CDAWeb response omitted {name}.") from exc
+        parameter = parameters[index]
+        values = np.asarray([row[index] for row in payload.get("data", [])], dtype=float)
+        fill = parameter.get("fill")
+        if fill is not None:
+            try:
+                values[np.isclose(values, float(fill))] = np.nan
+            except (TypeError, ValueError):
+                pass
+        values[np.abs(values) >= 1.0e30] = np.nan
+        return values
+
+    @classmethod
+    def _hapi_time(cls, payload: dict[str, Any]) -> np.ndarray:
+        data = payload.get("data", [])
+        if not data:
+            raise ValueError("CDAWeb returned no samples for this interval.")
+        return np.asarray(
+            [str(row[0]).replace("Z", "") for row in data], dtype="datetime64[ns]"
+        )
+
+    @classmethod
+    def _fetch_hapi(cls, dataset, parameters, start, end) -> dict[str, Any]:
+        import requests
+        response = requests.get(
+            cls.HAPI_DATA_URL,
+            params={
+                "id": dataset,
+                "parameters": parameters,
+                "time.min": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "time.max": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "format": "json",
+            },
+            timeout=240,
+        )
+        response.raise_for_status()
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            detail = response.text.strip().strip(",")[:500]
+            raise RuntimeError(
+                f"CDAWeb returned an invalid HAPI response: {detail or 'empty response'}"
+            ) from exc
+        status = payload.get("status", {})
+        if int(status.get("code", 1200)) != 1200:
+            raise RuntimeError(status.get("message", "CDAWeb HAPI request failed."))
+        return payload
+
+    @staticmethod
+    def _interpolate(times, values, targets) -> np.ndarray:
+        times_s = np.asarray(times, dtype="datetime64[ns]").astype(np.int64) / 1e9
+        targets_s = np.asarray(targets, dtype="datetime64[ns]").astype(np.int64) / 1e9
+        values = np.asarray(values, dtype=float)
+        finite = np.isfinite(times_s) & np.isfinite(values)
+        if np.count_nonzero(finite) < 2:
+            return np.full(len(targets_s), np.nan)
+        x = times_s[finite]
+        y = values[finite]
+        order = np.argsort(x)
+        x, y = x[order], y[order]
+        unique = np.concatenate(([True], np.diff(x) > 0))
+        output = np.interp(targets_s, x[unique], y[unique], left=np.nan, right=np.nan)
+        return output
+
+    @classmethod
+    def _propagate_spacecraft_data(
+        cls, source: str, spec: dict[str, str], mfi, plasma, start, end, cadence_s
+    ) -> dict[str, Any]:
+        mfi_times = cls._hapi_time(mfi)
+        plasma_times = cls._hapi_time(plasma)
+        bgsm = cls._hapi_array(mfi, "BGSM")
+        bgse = cls._hapi_array(mfi, spec["mfi_gse"])
+        density_native = cls._hapi_array(plasma, spec["density"])
+        speed_raw = cls._hapi_array(plasma, spec["speed"])
+        speed_native = (
+            np.linalg.norm(speed_raw, axis=1) if speed_raw.ndim == 2 else speed_raw
+        )
+        position = cls._hapi_array(plasma, spec["position"])
+        if position.ndim != 2 or position.shape[1] < 1:
+            raise ValueError("Spacecraft GSE position is unavailable for propagation.")
+
+        start64 = np.datetime64(start, "s")
+        end64 = np.datetime64(end, "s")
+        observation_grid = np.arange(
+            start64 - np.timedelta64(2, "h"),
+            end64 + np.timedelta64(cadence_s, "s"),
+            np.timedelta64(cadence_s, "s"),
+        ).astype("datetime64[ns]")
+        bx = cls._interpolate(mfi_times, bgse[:, 0], observation_grid)
+        by = cls._interpolate(mfi_times, bgsm[:, 1], observation_grid)
+        bz = cls._interpolate(mfi_times, bgsm[:, 2], observation_grid)
+        speed = cls._interpolate(plasma_times, speed_native, observation_grid)
+        density = cls._interpolate(plasma_times, density_native, observation_grid)
+        x_gse = cls._interpolate(plasma_times, position[:, 0], observation_grid)
+
+        target_x_km = cls.BOW_SHOCK_NOSE_RE * cls.EARTH_RADIUS_KM
+        with np.errstate(invalid="ignore", divide="ignore"):
+            delay_s = (x_gse - target_x_km) / speed
+        delay_s[(speed < 100.0) | (delay_s < 0.0) | (delay_s > 4 * 3600.0)] = np.nan
+        valid_delay = np.isfinite(delay_s)
+        if np.count_nonzero(valid_delay) < 2:
+            raise ValueError("Insufficient valid position/speed samples for propagation.")
+        arrival_times = observation_grid[valid_delay] + (
+            delay_s[valid_delay] * 1e9
+        ).astype("timedelta64[ns]")
+        output_times = np.arange(
+            start64, end64 + np.timedelta64(cadence_s, "s"),
+            np.timedelta64(cadence_s, "s"),
+        ).astype("datetime64[ns]")
+
+        result: dict[str, Any] = {
+            "times": output_times,
+            "source": source,
+            "propagation": (
+                "Ballistic 1-D convection from spacecraft GSE X to a nominal "
+                "15 Re bow-shock nose using measured solar-wind speed"
+            ),
+        }
+        for name, values in (
+            ("IMF Bx (GSE)", bx), ("IMF By (GSM)", by),
+            ("IMF Bz (GSM)", bz), ("Solar-wind speed", speed),
+            ("Proton density", density),
+        ):
+            result[name] = cls._interpolate(
+                arrival_times, values[valid_delay], output_times
+            )
+        result["Dynamic pressure"] = (
+            1.67262192369e-6
+            * result["Proton density"] * result["Solar-wind speed"] ** 2
+        )
+        return result
+
+    def _download_and_propagate_spacecraft(self, source: str) -> None:
+        try:
+            start, end = self._solar_interval()
+            resolution = self._omni_resolution_var.get().strip()
+            cadence_s = self.RESOLUTION_SECONDS[resolution]
+            folder = Path(self._omni_folder_var.get()).expanduser().resolve()
+            spec = self.SOURCE_DATASETS[source]
+        except Exception as exc:
+            viewer.messagebox.showerror("Solar-wind download", str(exc))
+            return
+        self._omni_status_var.set(
+            f"Downloading {source.split()[0]} magnetic, plasma, and position data…"
+        )
+
+        def worker() -> None:
+            try:
+                # Extra upstream context is needed because arrival times are later.
+                query_start = start - timedelta(hours=4)
+                mfi = self._fetch_hapi(
+                    spec["mfi"], spec["mfi_parameters"], query_start, end
+                )
+                plasma = self._fetch_hapi(
+                    spec["plasma"], spec["plasma_parameters"], query_start, end
+                )
+                data = self._propagate_spacecraft_data(
+                    source, spec, mfi, plasma, start, end, cadence_s
+                )
+                target_dir = folder / spec["token"] / resolution.replace(" ", "_") / f"{start:%Y}"
+                target_dir.mkdir(parents=True, exist_ok=True)
+                target = target_dir / (
+                    f"{spec['token']}_propagated_{resolution.replace(' ', '')}_"
+                    f"{start:%Y%m%dT%H%M%S}_{end:%Y%m%dT%H%M%S}.npz"
+                )
+                np.savez_compressed(
+                    target,
+                    times=data["times"].astype("datetime64[ns]").astype(np.int64),
+                    bx=data["IMF Bx (GSE)"], by=data["IMF By (GSM)"],
+                    bz=data["IMF Bz (GSM)"], speed=data["Solar-wind speed"],
+                    density=data["Proton density"], pressure=data["Dynamic pressure"],
+                    source=np.asarray(data["source"]),
+                    propagation=np.asarray(data["propagation"]),
+                )
+                self.root.after(
+                    0, lambda: self._finish_omni_load(
+                        [target], data, f"Downloaded and propagated {source.split()[0]}"
+                    )
+                )
+            except Exception as exc:
+                self.root.after(0, lambda message=str(exc): self._omni_failed(message))
+        threading.Thread(target=worker, daemon=True).start()
+
+    @staticmethod
+    def _read_propagated_npz(filename: Path, start, end) -> dict[str, Any]:
+        with np.load(filename, allow_pickle=False) as product:
+            times = product["times"].astype("datetime64[ns]")
+            mask = (times >= np.datetime64(start, "ns")) & (times <= np.datetime64(end, "ns"))
+            if not np.any(mask):
+                raise ValueError("The propagated product has no samples in the requested interval.")
+            return {
+                "times": times[mask],
+                "IMF Bx (GSE)": product["bx"][mask],
+                "IMF By (GSM)": product["by"][mask],
+                "IMF Bz (GSM)": product["bz"][mask],
+                "Solar-wind speed": product["speed"][mask],
+                "Proton density": product["density"][mask],
+                "Dynamic pressure": product["pressure"][mask],
+                "source": str(product["source"]),
+                "propagation": str(product["propagation"]),
+            }
+
+    def open_existing_omni(self) -> None:
+        filenames = viewer.filedialog.askopenfilenames(
+            title="Open OMNI CDF or propagated ACE/Wind product",
+            filetypes=[
+                ("Solar-wind files", "*.cdf *.npz"),
+                ("CDF files", "*.cdf"),
+                ("Propagated products", "*.npz"),
+                ("All files", "*"),
+            ],
+        )
+        if not filenames:
+            return
+        try:
+            start, end = self._solar_interval()
+            files = [Path(name).resolve() for name in filenames]
+            suffixes = {path.suffix.lower() for path in files}
+            if suffixes == {".npz"}:
+                if len(files) != 1:
+                    raise ValueError("Open one propagated ACE/Wind NPZ product at a time.")
+                data = self._read_propagated_npz(files[0], start, end)
+            elif suffixes == {".cdf"}:
+                data = self._read_omni_files(files, start, end)
+            else:
+                raise ValueError("Do not mix OMNI CDF and propagated NPZ files.")
+            source_name = str(data.get("source", "OMNI"))
+            self._finish_omni_load(files, data, f"Opened {source_name}")
+        except Exception as exc:
+            viewer.messagebox.showerror("Open solar-wind data", str(exc))
+
+
+class _MultiSourceSolar(_SpacecraftData):
+    """Multiple solar sources and shared substorm-onset controls."""
+
+    SOLAR_SOURCES = ("OMNI", "ACE (propagated)", "WIND (propagated)")
+    SOURCE_DATASETS = {
+        "ACE (propagated)": _SpacecraftData.SOURCE_DATASETS["ACE (propagate)"],
+        "WIND (propagated)": _SpacecraftData.SOURCE_DATASETS["Wind (propagate)"],
+    }
+    SOURCE_STYLES = {
+        "OMNI": {"short": "OMNI", "linestyle": "-", "alpha": 0.95},
+        "ACE (propagated)": {
+            "short": "ACE", "linestyle": "--", "alpha": 0.95,
+        },
+        "WIND (propagated)": {
+            "short": "WIND", "linestyle": ":", "alpha": 1.0,
+        },
+    }
+
+    def __init__(self, initial_file: Optional[str] = None) -> None:
+        self.solar_wind_data: dict[str, dict[str, Any]] = {}
+        self.solar_wind_files: dict[str, list[Path]] = {}
+        self._solar_source_vars: dict[str, Any] = {}
+        self._show_solar_onsets_var = None
+        self._onset_plot_records: list[dict[str, Any]] = []
+        super().__init__(initial_file=initial_file)
+
+    # ------------------------------------------------------------------
+    # Solar-wind window and source selection
+    # ------------------------------------------------------------------
+
+    def _selected_solar_sources(self) -> list[str]:
+        if not self._solar_source_vars:
+            return [self.SOLAR_SOURCES[0]]
+        return [
+            source for source in self.SOLAR_SOURCES
+            if bool(self._solar_source_vars[source].get())
+        ]
+
+    def _active_solar_data(self) -> list[tuple[str, dict[str, Any]]]:
+        selected = set(self._selected_solar_sources())
+        return [
+            (source, self.solar_wind_data[source])
+            for source in self.SOLAR_SOURCES
+            if source in selected and source in self.solar_wind_data
+        ]
+
+    @staticmethod
+    def _find_action_frame(window) -> Any:
+        stack = list(window.winfo_children())
+        while stack:
+            widget = stack.pop()
+            try:
+                children = widget.winfo_children()
+            except Exception:
+                children = []
+            if any(
+                str(getattr(child, "cget", lambda _key: "")("text")).strip()
+                == "Resolution"
+                for child in children
+            ):
+                return widget
+            stack.extend(children)
+        return None
+
+    def open_solar_wind_window(self) -> None:
+        existed = self.solar_wind_window is not None
+        # Call v7 directly so v8's single-choice combobox is not installed.
+        _OmniPanels.open_solar_wind_window(self)
+        if existed or self.solar_wind_window is None:
+            return
+
+        tk, ttk = viewer.tk, viewer.ttk
+        window = self.solar_wind_window
+        window.title("Solar Wind - CDAWeb OMNI/ACE/Wind")
+        self._omni_folder_var.set(str(_APPLICATION_ROOT / "solar_wind_data"))
+        actions = self._find_action_frame(window)
+        if actions is None:
+            return
+
+        download_button = None
+        open_button = None
+        for child in actions.winfo_children():
+            try:
+                text = str(child.cget("text")).strip()
+            except Exception:
+                continue
+            if text == "Download OMNI":
+                download_button = child
+                child.configure(text="Download data", command=self.download_omni)
+            elif text == "Open existing OMNI":
+                open_button = child
+                child.configure(
+                    text="Open existing data", command=self.open_existing_omni
+                )
+
+        before = download_button or open_button
+        self._solar_source_vars = {
+            source: tk.BooleanVar(value=(source == "OMNI"))
+            for source in self.SOLAR_SOURCES
+        }
+        source_frame = ttk.Frame(actions)
+        pack_options = {"side": tk.LEFT, "padx": (0, 12)}
+        if before is not None:
+            pack_options["before"] = before
+        source_frame.pack(**pack_options)
+        ttk.Label(source_frame, text="Data Source").pack(
+            side=tk.LEFT, padx=(0, 5)
+        )
+        for source in self.SOLAR_SOURCES:
+            ttk.Checkbutton(
+                source_frame,
+                text=source,
+                variable=self._solar_source_vars[source],
+                command=self._source_selection_changed,
+            ).pack(side=tk.LEFT, padx=(0, 7))
+
+        self._show_solar_onsets_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            actions,
+            text="Show substorm onsets",
+            variable=self._show_solar_onsets_var,
+            command=self._refresh_solar_wind_preview,
+        ).pack(side=tk.LEFT, padx=(8, 0))
+
+        for child in window.winfo_children():
+            try:
+                if str(child.cget("text")) == "Local OMNI folder":
+                    child.configure(text="Local solar-wind data folder")
+                elif str(child.cget("text")) == "Selected OMNI time series":
+                    child.configure(text="Selected solar-wind time series")
+            except Exception:
+                pass
+        self._omni_status_var.set(
+            "Select one or more sources. OMNI is CDAWeb bow-shock propagated; "
+            "ACE and WIND use ballistic GSE-X propagation to a nominal 15 Re "
+            "bow-shock nose."
+        )
+
+    def _source_selection_changed(self) -> None:
+        active = self._active_solar_data()
+        if len(active) == 1:
+            self.omni_data = active[0][1]
+        self._refresh_solar_wind_preview()
+        for figure in list(getattr(self, "_figure_canvases", {})):
+            if getattr(figure, "_exploremag_omni_config", None):
+                self._apply_figure_omni(figure)
+
+    # ------------------------------------------------------------------
+    # Propagated products
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def _propagate_spacecraft_data(
+        cls, source: str, spec: dict[str, str], mfi, plasma,
+        start: datetime, end: datetime, cadence_s: int,
+    ) -> dict[str, Any]:
+        """Propagate one spacecraft product and retain the applied delay."""
+        mfi_times = cls._hapi_time(mfi)
+        plasma_times = cls._hapi_time(plasma)
+        bgsm = cls._hapi_array(mfi, "BGSM")
+        bgse = cls._hapi_array(mfi, spec["mfi_gse"])
+        density_native = cls._hapi_array(plasma, spec["density"])
+        speed_raw = cls._hapi_array(plasma, spec["speed"])
+        speed_native = (
+            np.linalg.norm(speed_raw, axis=1)
+            if speed_raw.ndim == 2 else speed_raw
+        )
+        position = cls._hapi_array(plasma, spec["position"])
+        if position.ndim != 2 or position.shape[1] < 1:
+            raise ValueError("Spacecraft GSE position is unavailable for propagation.")
+
+        start64 = np.datetime64(start, "s")
+        end64 = np.datetime64(end, "s")
+        observation_grid = np.arange(
+            start64 - np.timedelta64(2, "h"),
+            end64 + np.timedelta64(cadence_s, "s"),
+            np.timedelta64(cadence_s, "s"),
+        ).astype("datetime64[ns]")
+        bx = cls._interpolate(mfi_times, bgse[:, 0], observation_grid)
+        by = cls._interpolate(mfi_times, bgsm[:, 1], observation_grid)
+        bz = cls._interpolate(mfi_times, bgsm[:, 2], observation_grid)
+        speed = cls._interpolate(plasma_times, speed_native, observation_grid)
+        density = cls._interpolate(plasma_times, density_native, observation_grid)
+        x_gse = cls._interpolate(plasma_times, position[:, 0], observation_grid)
+
+        target_x_km = cls.BOW_SHOCK_NOSE_RE * cls.EARTH_RADIUS_KM
+        with np.errstate(invalid="ignore", divide="ignore"):
+            delay_s = (x_gse - target_x_km) / speed
+        delay_s[(speed < 100.0) | (delay_s < 0.0) | (delay_s > 4 * 3600.0)] = np.nan
+        valid_delay = np.isfinite(delay_s)
+        if np.count_nonzero(valid_delay) < 2:
+            raise ValueError(
+                "Insufficient valid position/speed samples for propagation."
+            )
+        arrival_times = observation_grid[valid_delay] + (
+            delay_s[valid_delay] * 1e9
+        ).astype("timedelta64[ns]")
+        output_times = np.arange(
+            start64,
+            end64 + np.timedelta64(cadence_s, "s"),
+            np.timedelta64(cadence_s, "s"),
+        ).astype("datetime64[ns]")
+
+        result: dict[str, Any] = {
+            "times": output_times,
+            "source": source,
+            "propagation": (
+                "Ballistic 1-D convection from spacecraft GSE X to a nominal "
+                "15 Re bow-shock nose using measured solar-wind speed"
+            ),
+            # Delay is interpolated at arrival time, exactly like the aligned
+            # physical variables, and retained in seconds in the product.
+            "Propagation time": cls._interpolate(
+                arrival_times, delay_s[valid_delay], output_times
+            ),
+        }
+        for name, values in (
+            ("IMF Bx (GSE)", bx),
+            ("IMF By (GSM)", by),
+            ("IMF Bz (GSM)", bz),
+            ("Solar-wind speed", speed),
+            ("Proton density", density),
+        ):
+            result[name] = cls._interpolate(
+                arrival_times, values[valid_delay], output_times
+            )
+        result["Dynamic pressure"] = (
+            1.67262192369e-6
+            * result["Proton density"]
+            * result["Solar-wind speed"] ** 2
+        )
+        return result
+
+    @staticmethod
+    def _save_propagated_npz(target: Path, data: dict[str, Any]) -> None:
+        np.savez_compressed(
+            target,
+            times=data["times"].astype("datetime64[ns]").astype(np.int64),
+            bx=data["IMF Bx (GSE)"],
+            by=data["IMF By (GSM)"],
+            bz=data["IMF Bz (GSM)"],
+            speed=data["Solar-wind speed"],
+            density=data["Proton density"],
+            pressure=data["Dynamic pressure"],
+            propagation_seconds=data["Propagation time"],
+            source=np.asarray(data["source"]),
+            propagation=np.asarray(data["propagation"]),
+        )
+
+    @staticmethod
+    def _read_propagated_npz(filename: Path, start, end) -> dict[str, Any]:
+        with np.load(filename, allow_pickle=False) as product:
+            times = product["times"].astype("datetime64[ns]")
+            mask = (
+                (times >= np.datetime64(start, "ns"))
+                & (times <= np.datetime64(end, "ns"))
+            )
+            if not np.any(mask):
+                raise ValueError(
+                    f"{filename.name} has no samples in the requested interval."
+                )
+            delay = (
+                product["propagation_seconds"][mask]
+                if "propagation_seconds" in product.files
+                else np.full(np.count_nonzero(mask), np.nan)
+            )
+            return {
+                "times": times[mask],
+                "IMF Bx (GSE)": product["bx"][mask],
+                "IMF By (GSM)": product["by"][mask],
+                "IMF Bz (GSM)": product["bz"][mask],
+                "Solar-wind speed": product["speed"][mask],
+                "Proton density": product["density"][mask],
+                "Dynamic pressure": product["pressure"][mask],
+                "Propagation time": delay,
+                "source": str(np.asarray(product["source"]).item()),
+                "propagation": str(np.asarray(product["propagation"]).item()),
+            }
+
+    @classmethod
+    def _read_propagated_files(
+        cls, files: list[Path], start: datetime, end: datetime
+    ) -> dict[str, Any]:
+        parts = [cls._read_propagated_npz(path, start, end) for path in files]
+        sources = {cls._canonical_source(part["source"]) for part in parts}
+        if len(sources) != 1:
+            raise ValueError("Propagated files from different spacecraft were mixed.")
+        keys = tuple(cls.OMNI_PARAMETERS) + ("Propagation time",)
+        times = np.concatenate([np.asarray(part["times"]) for part in parts])
+        order = np.argsort(times)
+        ordered_times = times[order]
+        unique = np.concatenate(([True], np.diff(ordered_times.astype(np.int64)) > 0))
+        result: dict[str, Any] = {
+            "times": ordered_times[unique],
+            "source": next(iter(sources)),
+            "propagation": parts[0].get("propagation", ""),
+        }
+        for key in keys:
+            values = np.concatenate([np.asarray(part[key]) for part in parts])[order]
+            result[key] = values[unique]
+        return result
+
+    @classmethod
+    def _canonical_source(cls, value: str) -> str:
+        text = str(value).strip().lower()
+        if "ace" in text:
+            return "ACE (propagated)"
+        if "wind" in text:
+            return "WIND (propagated)"
+        return "OMNI"
+
+    # ------------------------------------------------------------------
+    # Combined open/download workflows
+    # ------------------------------------------------------------------
+
+    def _download_omni_sync(
+        self, start: datetime, end: datetime, folder: Path, resolution: str
+    ) -> tuple[list[Path], dict[str, Any]]:
+        import requests
+
+        dataset, local_subfolder = self.OMNI_RESOLUTIONS[resolution]
+        urls: dict[str, dict[str, Any]] = {}
+        for query_start, query_end in self._omni_api_intervals(start, end):
+            interval = (
+                f"{query_start:%Y%m%dT%H%M%SZ},"
+                f"{query_end:%Y%m%dT%H%M%SZ}"
+            )
+            api_url = f"{self.OMNI_API_ROOT}/{dataset}/orig_data/{interval}/"
+            response = requests.get(
+                api_url, headers={"Accept": "application/json"}, timeout=90
+            )
+            response.raise_for_status()
+            descriptions = response.json().get("FileDescription", [])
+            if isinstance(descriptions, dict):
+                descriptions = [descriptions]
+            for description in descriptions:
+                url = str(description.get("Name", "")).strip()
+                if url.lower().endswith(".cdf"):
+                    urls[url] = description
+        if not urls:
+            raise RuntimeError(
+                f"CDAWeb returned no {resolution} OMNI files for the interval."
+            )
+
+        files: list[Path] = []
+        for url in sorted(urls):
+            parsed_path = Path(urllib.parse.urlparse(url).path)
+            year = next(
+                (part for part in parsed_path.parts
+                 if len(part) == 4 and part.isdigit()),
+                str(start.year),
+            )
+            target = folder / local_subfolder / year / parsed_path.name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            expected = int(urls[url].get("Length", 0) or 0)
+            if (
+                not target.exists()
+                or target.stat().st_size == 0
+                or (expected and target.stat().st_size != expected)
+            ):
+                response = requests.get(url, timeout=240)
+                response.raise_for_status()
+                target.write_bytes(response.content)
+            files.append(target)
+        data = self._read_omni_files(files, start, end)
+        data["source"] = "OMNI"
+        return files, data
+
+    def _download_spacecraft_sync(
+        self, source: str, start: datetime, end: datetime,
+        folder: Path, resolution: str,
+    ) -> tuple[list[Path], dict[str, Any]]:
+        spec = self.SOURCE_DATASETS[source]
+        query_start = start - timedelta(hours=4)
+        mfi = self._fetch_hapi(
+            spec["mfi"], spec["mfi_parameters"], query_start, end
+        )
+        plasma = self._fetch_hapi(
+            spec["plasma"], spec["plasma_parameters"], query_start, end
+        )
+        data = self._propagate_spacecraft_data(
+            source, spec, mfi, plasma, start, end,
+            self.RESOLUTION_SECONDS[resolution],
+        )
+        target_dir = (
+            folder / spec["token"] / resolution.replace(" ", "_") / f"{start:%Y}"
+        )
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / (
+            f"{spec['token']}_propagated_{resolution.replace(' ', '')}_"
+            f"{start:%Y%m%dT%H%M%S}_{end:%Y%m%dT%H%M%S}.npz"
+        )
+        self._save_propagated_npz(target, data)
+        return [target], data
+
+    def download_omni(self) -> None:
+        sources = self._selected_solar_sources()
+        if not sources:
+            viewer.messagebox.showerror(
+                "Download data", "Select at least one data source."
+            )
+            return
+        try:
+            start, end = self._solar_interval()
+            folder = Path(self._omni_folder_var.get()).expanduser().resolve()
+            folder.mkdir(parents=True, exist_ok=True)
+            resolution = self._omni_resolution_var.get().strip()
+            if resolution not in self.OMNI_RESOLUTIONS:
+                raise ValueError(f"Unknown resolution: {resolution}")
+        except Exception as exc:
+            viewer.messagebox.showerror("Download data", str(exc))
+            return
+        self._omni_status_var.set(
+            "Downloading " + ", ".join(self.SOURCE_STYLES[s]["short"] for s in sources) + "…"
+        )
+
+        def worker() -> None:
+            files_by_source: dict[str, list[Path]] = {}
+            data_by_source: dict[str, dict[str, Any]] = {}
+            try:
+                for source in sources:
+                    self.root.after(
+                        0,
+                        lambda current=source: self._omni_status_var.set(
+                            f"Downloading and preparing {current}…"
+                        ),
+                    )
+                    if source == "OMNI":
+                        files, data = self._download_omni_sync(
+                            start, end, folder, resolution
+                        )
+                    else:
+                        files, data = self._download_spacecraft_sync(
+                            source, start, end, folder, resolution
+                        )
+                    files_by_source[source] = files
+                    data_by_source[source] = data
+                self.root.after(
+                    0,
+                    lambda: self._finish_solar_load(
+                        files_by_source, data_by_source, "Downloaded"
+                    ),
+                )
+            except Exception as exc:
+                self.root.after(
+                    0, lambda message=str(exc): self._solar_load_failed(message)
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def open_existing_omni(self) -> None:
+        sources = self._selected_solar_sources()
+        if not sources:
+            viewer.messagebox.showerror(
+                "Open existing data", "Select at least one data source."
+            )
+            return
+        filenames = viewer.filedialog.askopenfilenames(
+            title="Open selected OMNI CDF and/or propagated ACE/WIND products",
+            filetypes=[
+                ("Solar-wind files", "*.cdf *.npz"),
+                ("OMNI CDF files", "*.cdf"),
+                ("Propagated products", "*.npz"),
+                ("All files", "*"),
+            ],
+        )
+        if not filenames:
+            return
+        try:
+            start, end = self._solar_interval()
+            paths = [Path(name).resolve() for name in filenames]
+            cdf_files = [path for path in paths if path.suffix.lower() == ".cdf"]
+            npz_files = [path for path in paths if path.suffix.lower() == ".npz"]
+            if len(cdf_files) + len(npz_files) != len(paths):
+                raise ValueError("Only CDAWeb CDF and propagated NPZ files are supported.")
+
+            grouped_npz: dict[str, list[Path]] = {}
+            for path in npz_files:
+                with np.load(path, allow_pickle=False) as product:
+                    source = self._canonical_source(
+                        str(np.asarray(product["source"]).item())
+                    )
+                grouped_npz.setdefault(source, []).append(path)
+
+            files_by_source: dict[str, list[Path]] = {}
+            data_by_source: dict[str, dict[str, Any]] = {}
+            for source in sources:
+                if source == "OMNI":
+                    if not cdf_files:
+                        raise ValueError("Select one or more OMNI CDF files.")
+                    data = self._read_omni_files(cdf_files, start, end)
+                    data["source"] = "OMNI"
+                    files_by_source[source] = cdf_files
+                else:
+                    source_files = grouped_npz.get(source, [])
+                    if not source_files:
+                        raise ValueError(f"Select a {source} NPZ product.")
+                    data = self._read_propagated_files(source_files, start, end)
+                    files_by_source[source] = source_files
+                data_by_source[source] = data
+            self._finish_solar_load(files_by_source, data_by_source, "Opened")
+        except Exception as exc:
+            viewer.messagebox.showerror("Open existing data", str(exc))
+
+    def _finish_solar_load(
+        self,
+        files_by_source: dict[str, list[Path]],
+        data_by_source: dict[str, dict[str, Any]],
+        verb: str,
+    ) -> None:
+        self.solar_wind_files.update(files_by_source)
+        self.solar_wind_data.update(data_by_source)
+        selected_loaded = [
+            source for source in self._selected_solar_sources()
+            if source in self.solar_wind_data
+        ]
+        # The inherited plotting/analysis controls continue to see a normal
+        # single-source dictionary.  Multi-source drawing uses solar_wind_data.
+        if selected_loaded:
+            self.omni_data = self.solar_wind_data[selected_loaded[0]]
+            self.omni_files = [
+                path for source in selected_loaded
+                for path in self.solar_wind_files.get(source, [])
+            ]
+        sample_text = ", ".join(
+            f"{self.SOURCE_STYLES[source]['short']} "
+            f"({len(data_by_source[source]['times']):,} samples)"
+            for source in data_by_source
+        )
+        self._omni_status_var.set(f"{verb}: {sample_text}.")
+        self._refresh_solar_wind_preview()
+
+    def _solar_load_failed(self, message: str) -> None:
+        self._omni_status_var.set("Solar-wind data load failed.")
+        viewer.messagebox.showerror("Solar-wind data", message)
+
+    # ------------------------------------------------------------------
+    # Multi-source rendering and propagation-time subplot
+    # ------------------------------------------------------------------
+
+    def _selected_omni_groups(
+        self, selected_names: Optional[list[str]] = None
+    ) -> list[tuple[str, list[str]]]:
+        groups = _OmniPanels._selected_omni_groups(
+            self, selected_names
+        )
+        if any(
+            source != "OMNI" and "Propagation time" in data
+            for source, data in self._active_solar_data()
+        ):
+            groups.append(("propagation", ["Propagation time"]))
+        return groups
+
+    def _draw_omni_group(self, axis, group: str, names: list[str]) -> list[Any]:
+        active = self._active_solar_data()
+        if not active and not self._solar_source_vars and self.omni_data:
+            active = [(self._canonical_source(self.omni_data.get("source", "OMNI")), self.omni_data)]
+        if not active:
+            axis.grid(True, alpha=0.25)
+            axis.text(
+                0.5, 0.5, "No selected source is loaded",
+                transform=axis.transAxes, ha="center", va="center", fontsize=9,
+            )
+            return [axis]
+        if len(active) == 1 and group != "propagation":
+            saved = self.omni_data
+            try:
+                self.omni_data = active[0][1]
+                return _OmniPanels._draw_omni_group(
+                    self, axis, group, names
+                )
+            finally:
+                self.omni_data = saved
+
+        axis.grid(True, alpha=0.25)
+        if group == "propagation":
+            plotted = 0
+            for source, data in active:
+                if source == "OMNI" or "Propagation time" not in data:
+                    continue
+                style = self.SOURCE_STYLES[source]
+                delay_minutes = np.asarray(data["Propagation time"], dtype=float) / 60.0
+                if not np.any(np.isfinite(delay_minutes)):
+                    continue
+                axis.plot(
+                    data["times"], delay_minutes,
+                    color="#7b3294", linestyle=style["linestyle"],
+                    alpha=style["alpha"], linewidth=1.15,
+                    label=style["short"],
+                )
+                plotted += 1
+            axis.set_ylabel("Propagation\ntime (min)")
+            axis.set_title("Propagation time", fontsize=10)
+            if plotted:
+                axis.legend(loc="upper right", ncol=plotted, fontsize=8)
+            else:
+                axis.text(
+                    0.5, 0.5, "Propagation values unavailable in this product",
+                    transform=axis.transAxes, ha="center", va="center", fontsize=9,
+                )
+            return [axis]
+
+        colors = {
+            "IMF Bx (GSE)": "#1f77b4",
+            "IMF By (GSM)": "#ff7f0e",
+            "IMF Bz (GSM)": "#2ca02c",
+            "Proton density": "#9467bd",
+            "Solar-wind speed": "#d62728",
+            "Dynamic pressure": "#6a3d9a",
+        }
+        short_names = {
+            "IMF Bx (GSE)": "Bx GSE",
+            "IMF By (GSM)": "By GSM",
+            "IMF Bz (GSM)": "Bz GSM",
+            "Proton density": "Density",
+            "Solar-wind speed": "Speed",
+            "Dynamic pressure": "Dynamic pressure",
+        }
+        axes = [axis]
+        speed_axis = None
+        for source, data in active:
+            style = self.SOURCE_STYLES[source]
+            for name in names:
+                target = axis
+                if group == "plasma" and name == "Solar-wind speed" and "Proton density" in names:
+                    if speed_axis is None:
+                        speed_axis = axis.twinx()
+                        axes.append(speed_axis)
+                    target = speed_axis
+                target.plot(
+                    data["times"], data[name], color=colors[name],
+                    linestyle=style["linestyle"], alpha=style["alpha"],
+                    linewidth=1.0,
+                    label=f"{short_names[name]} — {style['short']}",
+                )
+
+        if group == "magnetic":
+            axis.set_ylabel("IMF (nT)")
+        elif group == "plasma":
+            if "Proton density" in names:
+                axis.set_ylabel("Density (cm⁻³)", color=colors["Proton density"])
+                axis.tick_params(axis="y", labelcolor=colors["Proton density"])
+            elif "Solar-wind speed" in names:
+                axis.set_ylabel("Speed (km/s)", color=colors["Solar-wind speed"])
+                axis.tick_params(axis="y", labelcolor=colors["Solar-wind speed"])
+            if speed_axis is not None:
+                speed_axis.set_ylabel("Speed (km/s)", color=colors["Solar-wind speed"])
+                speed_axis.tick_params(axis="y", labelcolor=colors["Solar-wind speed"])
+        else:
+            axis.set_ylabel("Pressure (nPa)")
+
+        handles: list[Any] = []
+        labels: list[str] = []
+        for current in axes:
+            current_handles, current_labels = current.get_legend_handles_labels()
+            handles.extend(current_handles)
+            labels.extend(current_labels)
+        if handles:
+            axis.legend(handles, labels, loc="upper right", ncol=min(3, len(handles)), fontsize=8)
+        return axes
+
+    def _draw_onsets_on_axes(self, axes: list[Any]) -> list[Any]:
+        artists: list[Any] = []
+        if not self.selected_substorm_events:
+            return artists
+        for index, axis in enumerate(axes):
+            artists.extend(
+                self._draw_selected_substorm_lines(
+                    axis,
+                    show_numbers=(index == 0),
+                    line_color="#e31a1c",
+                    line_alpha=0.9,
+                    line_zorder=5.0,
+                )
+            )
+        return artists
+
+    def _refresh_solar_wind_preview(self) -> None:
+        _OmniPanels._refresh_solar_wind_preview(self)
+        canvas = self._omni_preview_canvas
+        if canvas is None:
+            return
+        figure = canvas.figure
+        old = getattr(figure, "_exploremag_onset_artists", [])
+        for artist in old:
+            try:
+                artist.remove()
+            except (ValueError, AttributeError):
+                pass
+        show = (
+            self._show_solar_onsets_var is None
+            or bool(self._show_solar_onsets_var.get())
+        )
+        primary_axes = [axis for axis in figure.axes if not hasattr(axis, "_exploremag_twin")]
+        # Exclude duplicate twinx axes by retaining axes with a title or a left ylabel.
+        primary_axes = [
+            axis for axis in primary_axes
+            if axis.yaxis.get_label_position() == "left"
+        ]
+        artists = self._draw_onsets_on_axes(primary_axes) if show else []
+        figure._exploremag_onset_artists = artists
+        canvas.draw_idle()
+
+    # ------------------------------------------------------------------
+    # Onset controls for SML and regional/custom index windows
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_onset_target_window(title: str, figure) -> bool:
+        lower_title = title.lower()
+        if any(
+            token in lower_title
+            for token in ("supermag indices", "sml", "regional index")
+        ):
+            return True
+        labels = " ".join(
+            f"{axis.get_title()} {axis.get_ylabel()}".lower()
+            for axis in figure.axes
+        )
+        return "sml" in labels or "manual index" in labels
+
+    @staticmethod
+    def _onset_axes_for_figure(figure, requested_axes=None) -> list[Any]:
+        if requested_axes:
+            return [axis for axis in requested_axes if axis in figure.axes]
+        time_axes = _GroundAnalysis._time_series_axes(figure)
+        if time_axes:
+            return time_axes
+        return [
+            axis for axis in figure.axes
+            if "smu" in axis.get_title().lower()
+            or "sml" in axis.get_title().lower()
+        ]
+
+    def _new_figure_window(self, title, figure, default_filename, **kwargs) -> None:
+        is_target = self._is_onset_target_window(title, figure)
+        cursor_axes = list(kwargs.get("cursor_axes") or [])
+        if is_target and not cursor_axes:
+            cursor_axes = self._onset_axes_for_figure(figure)
+            if cursor_axes:
+                # This also lets v7 retain the canvas needed for live marker
+                # updates in image-style SMU_R/SML_R windows.
+                kwargs["cursor_axes"] = cursor_axes
+        _OmniPanels._new_figure_window(
+            self, title, figure, default_filename, **kwargs
+        )
+        if not is_target or not self._plot_windows:
+            return
+        window = self._plot_windows[-1]
+        canvas = self._figure_canvases.get(figure)
+        if canvas is None:
+            return
+        axes = self._onset_axes_for_figure(figure, cursor_axes)
+        if not axes:
+            return
+
+        variable = viewer.tk.BooleanVar(value=True)
+        record: dict[str, Any] = {
+            "window": window,
+            "canvas": canvas,
+            "axes": axes,
+            "variable": variable,
+            "artists": [],
+        }
+        controls = viewer.ttk.Frame(window, padding=(6, 2))
+        container = next(
+            (child for child in window.winfo_children()
+             if str(child.winfo_class()) in {"TFrame", "Frame"}
+             and any(str(grand.winfo_class()) == "Canvas" for grand in child.winfo_children())),
+            None,
+        )
+        pack_options = {"fill": viewer.tk.X, "padx": 5, "pady": (0, 4)}
+        if container is not None:
+            pack_options["before"] = container
+        controls.pack(**pack_options)
+        viewer.ttk.Checkbutton(
+            controls,
+            text="Show substorm onsets",
+            variable=variable,
+            command=lambda item=record: self._refresh_onset_record(item),
+        ).pack(side=viewer.tk.LEFT)
+        self._onset_plot_records.append(record)
+        self._refresh_onset_record(record)
+
+    def _refresh_onset_record(self, record: dict[str, Any]) -> None:
+        for artist in record.get("artists", []):
+            try:
+                artist.remove()
+            except (ValueError, AttributeError):
+                pass
+        record["artists"] = []
+        window = record.get("window")
+        if window is None or not window.winfo_exists():
+            return
+        if bool(record["variable"].get()):
+            record["artists"] = self._draw_onsets_on_axes(record["axes"])
+        record["canvas"].draw_idle()
+
+    def _refresh_onset_plot_records(self) -> None:
+        active: list[dict[str, Any]] = []
+        for record in self._onset_plot_records:
+            window = record.get("window")
+            if window is not None and window.winfo_exists():
+                self._refresh_onset_record(record)
+                active.append(record)
+        self._onset_plot_records = active
+        if self.solar_wind_window is not None:
+            try:
+                if self.solar_wind_window.winfo_exists():
+                    self._refresh_solar_wind_preview()
+            except Exception:
+                pass
+
+    def apply_selected_substorms(self) -> None:
+        super().apply_selected_substorms()
+        self._refresh_onset_plot_records()
+
+    def unmark_substorm_onsets(self) -> None:
+        super().unmark_substorm_onsets()
+        self._refresh_onset_plot_records()
+
+
+class _SolarTimingAndULFMaps(_MultiSourceSolar):
+    """Solar time shifts and comparative ULF maps."""
+
+    RATIO_PRESETS = {
+        "24–96 s / 150–600 s": (24.0, 96.0, 150.0, 600.0),
+        "60–100 s / 150–600 s": (60.0, 100.0, 150.0, 600.0),
+        "80–120 s / 150–600 s": (80.0, 120.0, 150.0, 600.0),
+        "24–96 s / 80–120 s": (24.0, 96.0, 80.0, 120.0),
+        "60–100 s / 80–120 s": (60.0, 100.0, 80.0, 120.0),
+    }
+    RATIO_STATISTICS = {
+        "Ratio at selected time": "selected",
+        "Maximum ratio in analysis interval": "maximum",
+        "Median ratio in analysis interval": "median",
+        "Ratio at each station's detected ULF onset time": "onset",
+    }
+
+    def __init__(self, initial_file: Optional[str] = None) -> None:
+        self._solar_shift_vars: dict[str, Any] = {}
+        self._solar_shift_seconds = {
+            "ACE (propagated)": 0.0,
+            "WIND (propagated)": 0.0,
+        }
+        self._capture_ulf_onset_results = False
+        self._captured_ulf_settings: Optional[dict[str, Any]] = None
+        self._captured_ulf_results: list[dict[str, Any]] = []
+        self.ulf_ratio_window = None
+        super().__init__(initial_file=initial_file)
+
+    # ------------------------------------------------------------------
+    # Solar wind: OMNI Timeshift and user-controlled ACE/WIND shifts
+    # ------------------------------------------------------------------
+
+    def open_solar_wind_window(self) -> None:
+        existed = self.solar_wind_window is not None
+        super().open_solar_wind_window()
+        if existed or self.solar_wind_window is None:
+            return
+        actions = self._find_action_frame(self.solar_wind_window)
+        if actions is None:
+            return
+        tk, ttk = viewer.tk, viewer.ttk
+        stack = list(actions.winfo_children())
+        while stack:
+            widget = stack.pop()
+            try:
+                text = str(widget.cget("text"))
+                if text == "ACE (propagated)":
+                    widget.configure(text="ACE (raw timestamps)")
+                elif text == "WIND (propagated)":
+                    widget.configure(text="WIND (raw timestamps)")
+            except Exception:
+                pass
+            try:
+                stack.extend(widget.winfo_children())
+            except Exception:
+                pass
+        choices = next(
+            (
+                child for child in self.solar_wind_window.winfo_children()
+                if str(getattr(child, "cget", lambda _key: "")("text"))
+                == "Solar-wind subplots"
+            ),
+            None,
+        )
+        shift_frame = ttk.Frame(self.solar_wind_window, padding=(8, 3))
+        pack_options = {"fill": tk.X}
+        if choices is not None:
+            pack_options["before"] = choices
+        shift_frame.pack(**pack_options)
+        self._solar_shift_vars = {}
+        for source, label in (
+            ("ACE (propagated)", "ACE time shift (s)"),
+            ("WIND (propagated)", "WIND time shift (s)"),
+        ):
+            variable = tk.StringVar(
+                value=f"{self._solar_shift_seconds.get(source, 0.0):g}"
+            )
+            self._solar_shift_vars[source] = variable
+            ttk.Label(shift_frame, text=label).pack(side=tk.LEFT, padx=(0, 4))
+            entry = ttk.Entry(shift_frame, textvariable=variable, width=8)
+            entry.pack(side=tk.LEFT, padx=(0, 8))
+            variable.trace_add(
+                "write", lambda *_args, selected=source: self._solar_shift_changed(selected)
+            )
+        self._omni_status_var.set(
+            "ACE and WIND are displayed on their unshifted observation-time grid. "
+            "Enter an optional shift in seconds; positive values move that source forward."
+        )
+
+    def _solar_shift_changed(self, source: str) -> None:
+        variable = self._solar_shift_vars.get(source)
+        if variable is None:
+            return
+        text = variable.get().strip()
+        try:
+            value = float(text)
+            if not np.isfinite(value):
+                raise ValueError
+        except ValueError:
+            return
+        self._solar_shift_seconds[source] = value
+        self._refresh_solar_wind_preview()
+        for figure in list(getattr(self, "_figure_canvases", {})):
+            if getattr(figure, "_exploremag_omni_config", None):
+                self._apply_figure_omni(figure)
+
+    def _source_plot_times(self, source: str, data: dict[str, Any]) -> np.ndarray:
+        times = np.asarray(data["times"], dtype="datetime64[ns]")
+        seconds = float(self._solar_shift_seconds.get(source, 0.0))
+        if source == "OMNI" or seconds == 0.0:
+            return times
+        nanoseconds = int(np.rint(seconds * 1.0e9))
+        return times + np.timedelta64(nanoseconds, "ns")
+
+    @classmethod
+    def _read_omni_files(cls, files, start=None, end=None) -> dict[str, Any]:
+        """Read normal OMNI parameters plus the native Timeshift variable."""
+        data = super()._read_omni_files(files, start, end)
+        try:
+            import cdflib
+        except ImportError:
+            data["Propagation time"] = np.full(len(data["times"]), np.nan)
+            return data
+
+        values_by_time: dict[int, float] = {}
+        for filename in files:
+            cdf = cdflib.CDF(str(filename))
+            try:
+                variables = cls._cdf_variables(cdf)
+                lookup = {name.lower(): name for name in variables}
+                epoch_name = next(
+                    (lookup[key] for key in ("epoch", "epoch1", "time") if key in lookup),
+                    None,
+                )
+                shift_name = lookup.get("timeshift")
+                if epoch_name is None or shift_name is None:
+                    continue
+                times = np.asarray(
+                    cdflib.cdfepoch.to_datetime(cdf.varget(epoch_name)),
+                    dtype="datetime64[ns]",
+                )
+                shifts = np.asarray(cdf.varget(shift_name), dtype=float).squeeze()
+                if shifts.ndim != 1 or len(shifts) != len(times):
+                    continue
+                attributes = cdf.varattsget(shift_name)
+                if isinstance(attributes, dict):
+                    fill = attributes.get("FILLVAL")
+                    if fill is not None:
+                        try:
+                            shifts[np.isclose(shifts, float(np.asarray(fill).squeeze()))] = np.nan
+                        except (TypeError, ValueError):
+                            pass
+                    valid_min = attributes.get("VALIDMIN")
+                    valid_max = attributes.get("VALIDMAX")
+                    if valid_min is not None:
+                        shifts[shifts < float(np.asarray(valid_min).squeeze())] = np.nan
+                    if valid_max is not None:
+                        shifts[shifts > float(np.asarray(valid_max).squeeze())] = np.nan
+                for stamp, shift in zip(times.astype(np.int64), shifts):
+                    values_by_time[int(stamp)] = float(shift)
+            finally:
+                close = getattr(cdf, "close", None)
+                if callable(close):
+                    close()
+        data["Propagation time"] = np.asarray(
+            [values_by_time.get(int(stamp), np.nan)
+             for stamp in np.asarray(data["times"], dtype="datetime64[ns]").astype(np.int64)],
+            dtype=float,
+        )
+        return data
+
+    @classmethod
+    def _raw_spacecraft_data(
+        cls, source: str, spec: dict[str, str], mfi, plasma,
+        start: datetime, end: datetime, cadence_s: int,
+    ) -> dict[str, Any]:
+        """Place ACE/WIND values on an unshifted regular observation-time grid."""
+        mfi_times = cls._hapi_time(mfi)
+        plasma_times = cls._hapi_time(plasma)
+        bgsm = cls._hapi_array(mfi, "BGSM")
+        bgse = cls._hapi_array(mfi, spec["mfi_gse"])
+        density_native = cls._hapi_array(plasma, spec["density"])
+        speed_raw = cls._hapi_array(plasma, spec["speed"])
+        speed_native = (
+            np.linalg.norm(speed_raw, axis=1)
+            if speed_raw.ndim == 2 else speed_raw
+        )
+        output_times = np.arange(
+            np.datetime64(start, "s"),
+            np.datetime64(end, "s") + np.timedelta64(cadence_s, "s"),
+            np.timedelta64(cadence_s, "s"),
+        ).astype("datetime64[ns]")
+        result: dict[str, Any] = {
+            "times": output_times,
+            "source": source,
+            "propagation": "None; unshifted spacecraft observation timestamps",
+        }
+        result["IMF Bx (GSE)"] = cls._interpolate(
+            mfi_times, bgse[:, 0], output_times
+        )
+        result["IMF By (GSM)"] = cls._interpolate(
+            mfi_times, bgsm[:, 1], output_times
+        )
+        result["IMF Bz (GSM)"] = cls._interpolate(
+            mfi_times, bgsm[:, 2], output_times
+        )
+        result["Solar-wind speed"] = cls._interpolate(
+            plasma_times, speed_native, output_times
+        )
+        result["Proton density"] = cls._interpolate(
+            plasma_times, density_native, output_times
+        )
+        result["Dynamic pressure"] = (
+            1.67262192369e-6
+            * result["Proton density"]
+            * result["Solar-wind speed"] ** 2
+        )
+        return result
+
+    @staticmethod
+    def _save_raw_spacecraft_npz(target: Path, data: dict[str, Any]) -> None:
+        np.savez_compressed(
+            target,
+            times=data["times"].astype("datetime64[ns]").astype(np.int64),
+            bx=data["IMF Bx (GSE)"],
+            by=data["IMF By (GSM)"],
+            bz=data["IMF Bz (GSM)"],
+            speed=data["Solar-wind speed"],
+            density=data["Proton density"],
+            pressure=data["Dynamic pressure"],
+            source=np.asarray(data["source"]),
+            propagation=np.asarray(data["propagation"]),
+            timestamp_mode=np.asarray("raw_observation_time"),
+        )
+
+    @staticmethod
+    def _read_propagated_npz(filename: Path, start, end) -> dict[str, Any]:
+        """Open only v10 raw ACE/WIND products, never mislabeled legacy shifts."""
+        with np.load(filename, allow_pickle=False) as product:
+            source = _SolarTimingAndULFMaps._canonical_source(
+                str(np.asarray(product["source"]).item())
+            )
+            mode = (
+                str(np.asarray(product["timestamp_mode"]).item())
+                if "timestamp_mode" in product.files else ""
+            )
+        if source != "OMNI" and mode != "raw_observation_time":
+            raise ValueError(
+                f"{filename.name} is a legacy ACE/WIND product whose timestamps "
+                "were already propagated. Its raw timestamps cannot be recovered; "
+                "download the source again with ExploreMag."
+            )
+        return _MultiSourceSolar._read_propagated_npz(filename, start, end)
+
+    def _download_spacecraft_sync(
+        self, source: str, start: datetime, end: datetime,
+        folder: Path, resolution: str,
+    ) -> tuple[list[Path], dict[str, Any]]:
+        spec = self.SOURCE_DATASETS[source]
+        # Extra context stabilizes interpolation at the requested boundaries;
+        # no arrival-time propagation is applied.
+        query_start = start - timedelta(hours=1)
+        query_end = end + timedelta(hours=1)
+        mfi = self._fetch_hapi(
+            spec["mfi"], spec["mfi_parameters"], query_start, query_end
+        )
+        plasma_parameters = ",".join(
+            parameter for parameter in spec["plasma_parameters"].split(",")
+            if parameter.strip() != spec["position"]
+        )
+        plasma = self._fetch_hapi(
+            spec["plasma"], plasma_parameters, query_start, query_end
+        )
+        data = self._raw_spacecraft_data(
+            source, spec, mfi, plasma, start, end,
+            self.RESOLUTION_SECONDS[resolution],
+        )
+        target_dir = (
+            folder / spec["token"] / resolution.replace(" ", "_") / f"{start:%Y}"
+        )
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / (
+            f"{spec['token']}_raw_{resolution.replace(' ', '')}_"
+            f"{start:%Y%m%dT%H%M%S}_{end:%Y%m%dT%H%M%S}.npz"
+        )
+        self._save_raw_spacecraft_npz(target, data)
+        return [target], data
+
+    def _selected_omni_groups(
+        self, selected_names: Optional[list[str]] = None
+    ) -> list[tuple[str, list[str]]]:
+        groups = _OmniPanels._selected_omni_groups(
+            self, selected_names
+        )
+        if any(
+            source == "OMNI" and "Propagation time" in data
+            for source, data in self._active_solar_data()
+        ):
+            groups.append(("propagation", ["Propagation time"]))
+        return groups
+
+    def _draw_omni_group(self, axis, group: str, names: list[str]) -> list[Any]:
+        if group == "propagation":
+            axis.grid(True, alpha=0.25)
+            plotted = False
+            for source, data in self._active_solar_data():
+                if source != "OMNI" or "Propagation time" not in data:
+                    continue
+                values = np.asarray(data["Propagation time"], dtype=float)
+                if not np.any(np.isfinite(values)):
+                    continue
+                axis.plot(
+                    data["times"], values, color="#7b3294", linewidth=1.05,
+                    label="OMNI Timeshift",
+                )
+                plotted = True
+            axis.set_ylabel("Propagation\ntime (s)")
+            axis.set_title("Propagation time", fontsize=10)
+            if plotted:
+                axis.legend(loc="upper right", fontsize=8)
+            else:
+                axis.text(
+                    0.5, 0.5, "OMNI Timeshift is unavailable",
+                    transform=axis.transAxes, ha="center", va="center", fontsize=9,
+                )
+            return [axis]
+
+        original = self.solar_wind_data
+        shifted: dict[str, dict[str, Any]] = {}
+        for source, data in original.items():
+            shifted_data = dict(data)
+            shifted_data["times"] = self._source_plot_times(source, data)
+            shifted[source] = shifted_data
+        self.solar_wind_data = shifted
+        try:
+            return super()._draw_omni_group(axis, group, names)
+        finally:
+            self.solar_wind_data = original
+
+    def _refresh_solar_wind_preview(self) -> None:
+        super()._refresh_solar_wind_preview()
+        canvas = self._omni_preview_canvas
+        active = self._active_solar_data()
+        if canvas is None or not active:
+            return
+        shifted_times = [self._source_plot_times(source, data) for source, data in active]
+        finite_ranges = [times for times in shifted_times if len(times)]
+        if not finite_ranges:
+            return
+        start = min(times[0] for times in finite_ranges)
+        end = max(times[-1] for times in finite_ranges)
+        primary_axes = [
+            axis for axis in canvas.figure.axes
+            if axis.yaxis.get_label_position() == "left"
+        ]
+        if primary_axes:
+            primary_axes[-1].set_xlim(start, end)
+            for artist in getattr(canvas.figure, "_exploremag_onset_artists", []):
+                try:
+                    artist.remove()
+                except (ValueError, AttributeError):
+                    pass
+            show_onsets = (
+                self._show_solar_onsets_var is None
+                or bool(self._show_solar_onsets_var.get())
+            )
+            canvas.figure._exploremag_onset_artists = (
+                self._draw_onsets_on_axes(primary_axes) if show_onsets else []
+            )
+            canvas.draw_idle()
+
+    # ------------------------------------------------------------------
+    # Shared scalar ULF contour-map renderer
+    # ------------------------------------------------------------------
+
+    def _create_ulf_scalar_contour_map(
+        self,
+        station_indices: np.ndarray,
+        values: np.ndarray,
+        *,
+        window_title: str,
+        filename: str,
+        map_title: str,
+        colorbar_label: str,
+        value_format,
+        cmap: str = "viridis",
+        symmetric: bool = False,
+        footer: str = "",
+    ) -> None:
+        if self.data is None:
+            raise ValueError("No magnetic data are loaded.")
+        station_indices = np.asarray(station_indices, dtype=int)
+        values = np.asarray(values, dtype=float)
+        lats = np.asarray(self.data.glat[station_indices], dtype=float)
+        lons = np.asarray(
+            viewer.normalize_longitude(self.data.glon[station_indices]), dtype=float
+        )
+        finite = np.isfinite(values) & np.isfinite(lats) & np.isfinite(lons)
+        station_indices, values = station_indices[finite], values[finite]
+        lats, lons = lats[finite], lons[finite]
+        if len(values) < 3:
+            raise ValueError("At least three stations with finite values are required.")
+        codes = np.asarray(self.data.station_codes[station_indices], dtype=str)
+
+        all_finite = np.isfinite(self.data.glat) & np.isfinite(self.data.glon)
+        all_lats = np.asarray(self.data.glat[all_finite], dtype=float)
+        all_lons = np.asarray(
+            viewer.normalize_longitude(self.data.glon[all_finite]), dtype=float
+        )
+        center_lon, all_relative_lons, data_lon_span = viewer.choose_longitude_window(
+            all_lons
+        )
+        relative_lons = np.asarray(
+            viewer.normalize_longitude(lons - center_lon), dtype=float
+        )
+        points = np.column_stack((relative_lons, lats))
+        centred = points - np.mean(points, axis=0, keepdims=True)
+        if np.linalg.matrix_rank(centred) < 2:
+            raise ValueError(
+                "The successful stations are nearly collinear; a 2-D contour map "
+                "requires latitude and longitude coverage."
+            )
+        if scipy_Rbf is None:
+            raise RuntimeError("SciPy's thin-plate radial-basis interpolator is unavailable.")
+
+        data_lat_min, data_lat_max = float(np.min(all_lats)), float(np.max(all_lats))
+        data_lat_pad = max(2.0, 0.12 * max(data_lat_max - data_lat_min, 1.0))
+        data_rel_min = float(np.min(all_relative_lons))
+        data_rel_max = float(np.max(all_relative_lons))
+        data_lon_pad = max(3.0, 0.12 * max(data_rel_max - data_rel_min, 1.0))
+        x_pad = max(3.0, 0.10 * max(float(np.ptp(relative_lons)), 1.0))
+        y_pad = max(2.0, 0.10 * max(float(np.ptp(lats)), 1.0))
+        x_grid = np.linspace(
+            float(np.min(relative_lons)) - x_pad,
+            float(np.max(relative_lons)) + x_pad,
+            180,
+        )
+        y_grid = np.linspace(
+            float(np.min(lats)) - y_pad,
+            float(np.max(lats)) + y_pad,
+            150,
+        )
+        grid_x, grid_y = np.meshgrid(x_grid, y_grid)
+        rbf = scipy_Rbf(
+            relative_lons, lats, values, function="thin_plate", smooth=1.0e-8
+        )
+        grid_values = np.asarray(rbf(grid_x, grid_y), dtype=float)
+        if getattr(viewer, "griddata", None) is not None:
+            hull_support = viewer.griddata(
+                points,
+                np.ones(len(points), dtype=float),
+                (grid_x, grid_y),
+                method="linear",
+            )
+            grid_values[~np.isfinite(hull_support)] = np.nan
+
+        value_min, value_max = float(np.min(values)), float(np.max(values))
+        if symmetric:
+            bound = max(abs(value_min), abs(value_max), 1.0e-6)
+            value_min, value_max = -bound, bound
+        elif np.isclose(value_min, value_max):
+            padding = max(abs(value_min) * 0.05, 1.0e-6)
+            value_min, value_max = value_min - padding, value_max + padding
+        grid_values = np.clip(grid_values, value_min, value_max)
+        levels = np.linspace(value_min, value_max, 17)
+
+        figure = Figure(figsize=(12.5, 8.5), dpi=100)
+        if viewer.HAS_CARTOPY:
+            projection = viewer.ccrs.PlateCarree(central_longitude=center_lon)
+            axis = figure.add_subplot(111, projection=projection)
+            axis.add_feature(viewer.cfeature.LAND, facecolor="#f0f0f0", edgecolor="none")
+            axis.add_feature(viewer.cfeature.OCEAN, facecolor="white")
+            axis.add_feature(viewer.cfeature.COASTLINE, linewidth=0.7)
+            axis.add_feature(viewer.cfeature.BORDERS, linewidth=0.5, linestyle=":")
+            axis.add_feature(viewer.cfeature.LAKES, alpha=0.45)
+            grid = axis.gridlines(
+                crs=viewer.ccrs.PlateCarree(), draw_labels=True,
+                linewidth=0.45, alpha=0.45, linestyle="--",
+            )
+            grid.top_labels = False
+            grid.right_labels = False
+            if data_lon_span >= 330.0:
+                axis.set_global()
+            else:
+                axis.set_extent(
+                    [max(-180.0, data_rel_min - data_lon_pad),
+                     min(180.0, data_rel_max + data_lon_pad),
+                     max(-90.0, data_lat_min - data_lat_pad),
+                     min(90.0, data_lat_max + data_lat_pad)],
+                    crs=projection,
+                )
+            axis.set_aspect("auto")
+            grid_lons = viewer.normalize_longitude(grid_x + center_lon)
+            filled = axis.contourf(
+                grid_lons, grid_y, grid_values, levels=levels, cmap=cmap,
+                alpha=0.76, transform=viewer.ccrs.PlateCarree(), zorder=2,
+            )
+            lines = axis.contour(
+                grid_lons, grid_y, grid_values, levels=levels,
+                colors="black", linewidths=0.55,
+                transform=viewer.ccrs.PlateCarree(), zorder=3,
+            )
+            axis.scatter(
+                lons, lats, c=values, cmap=cmap, vmin=value_min, vmax=value_max,
+                s=74, edgecolors="black", linewidths=0.8,
+                transform=viewer.ccrs.PlateCarree(), zorder=8,
+            )
+            text_x = lons
+            text_transform = viewer.ccrs.PlateCarree()
+        else:
+            axis = figure.add_subplot(111)
+            filled = axis.contourf(
+                grid_x, grid_y, grid_values, levels=levels, cmap=cmap, alpha=0.76
+            )
+            lines = axis.contour(
+                grid_x, grid_y, grid_values, levels=levels,
+                colors="black", linewidths=0.55,
+            )
+            axis.scatter(
+                relative_lons, lats, c=values, cmap=cmap,
+                vmin=value_min, vmax=value_max, s=74,
+                edgecolors="black", linewidths=0.8, zorder=8,
+            )
+            text_x = relative_lons
+            text_transform = None
+            axis.set_xlabel(f"Longitude relative to {center_lon:.1f}°")
+            axis.set_ylabel("Geographic latitude (deg)")
+            axis.grid(True, alpha=0.25)
+            axis.set_xlim(data_rel_min - data_lon_pad, data_rel_max + data_lon_pad)
+            axis.set_ylim(data_lat_min - data_lat_pad, data_lat_max + data_lat_pad)
+        try:
+            axis.clabel(lines, inline=True, fontsize=7, fmt=value_format)
+        except Exception:
+            pass
+        for x, lat, code, value in zip(text_x, lats, codes, values):
+            options = dict(fontsize=8, ha="left", va="bottom", zorder=10)
+            if text_transform is not None:
+                options["transform"] = text_transform
+            axis.text(
+                float(x), float(lat), f"{code}\n{value_format(float(value))}",
+                **options,
+            )
+        colorbar_axis = inset_axes(
+            axis, width="3.2%", height="100%", loc="lower left",
+            bbox_to_anchor=(1.025, 0.0, 1.0, 1.0),
+            bbox_transform=axis.transAxes, borderpad=0,
+        )
+        figure.colorbar(filled, cax=colorbar_axis, label=colorbar_label)
+        axis.set_title(map_title)
+        if footer:
+            figure.text(0.5, 0.018, footer, ha="center", fontsize=8)
+        figure.tight_layout(rect=(0.0, 0.04, 0.92, 0.97))
+        self._new_figure_window(
+            window_title, figure, filename, geometry="1350x900"
+        )
+
+    # ------------------------------------------------------------------
+    # Standardized ULF enhancement companion to onset-delay contours
+    # ------------------------------------------------------------------
+
+    def _ask_ulf_onset_settings(self) -> Optional[dict[str, Any]]:
+        settings = super()._ask_ulf_onset_settings()
+        if self._capture_ulf_onset_results:
+            self._captured_ulf_settings = settings
+        return settings
+
+    def _station_ulf_onset_result(
+        self, station_index: int, settings: dict[str, Any]
+    ) -> dict[str, Any]:
+        result = super()._station_ulf_onset_result(station_index, settings)
+        result["z_max"] = np.nan
+        quiet_std = float(result.get("quiet_std", np.nan))
+        quiet_mean = float(result.get("quiet_mean", np.nan))
+        if np.isfinite(quiet_mean) and np.isfinite(quiet_std) and quiet_std > 0.0:
+            times = np.asarray(result["times"], dtype="datetime64[ns]")
+            start64 = np.datetime64(settings["analysis_start"].replace(tzinfo=None), "ns")
+            end64 = np.datetime64(settings["analysis_end"].replace(tzinfo=None), "ns")
+            analysis = (times >= start64) & (times <= end64)
+            z_values = (
+                np.asarray(result["band_power"], dtype=float)[analysis] - quiet_mean
+            ) / quiet_std
+            finite_z = z_values[np.isfinite(z_values)]
+            if len(finite_z):
+                result["z_max"] = float(np.max(finite_z))
+        if self._capture_ulf_onset_results:
+            self._captured_ulf_results.append(result)
+        return result
+
+    def show_ulf_onset_contour_map(self) -> None:
+        self._captured_ulf_settings = None
+        self._captured_ulf_results = []
+        self._capture_ulf_onset_results = True
+        try:
+            # The inherited onset-delay calculation and figure remain unchanged.
+            super().show_ulf_onset_contour_map()
+        finally:
+            self._capture_ulf_onset_results = False
+        settings = self._captured_ulf_settings
+        valid = [
+            item for item in self._captured_ulf_results
+            if np.isfinite(float(item.get("z_max", np.nan)))
+        ]
+        if settings is None or len(valid) < 3:
+            if settings is not None:
+                viewer.messagebox.showwarning(
+                    "Standardized ULF Enhancement",
+                    "Fewer than three stations had a valid nonzero background "
+                    "standard deviation, so the companion Zmax map was not created.",
+                )
+            return
+        indices = np.asarray([item["station_index"] for item in valid], dtype=int)
+        z_max = np.asarray([item["z_max"] for item in valid], dtype=float)
+        try:
+            self._create_ulf_scalar_contour_map(
+                indices,
+                z_max,
+                window_title="Standardized ULF Enhancement",
+                filename="standardized_ULF_enhancement_Zmax.png",
+                map_title=(
+                    f"Standardized ULF Enhancement — "
+                    f"{settings['period_min']:g}–{settings['period_max']:g} s\n"
+                    f"Maximum during {self._format_gui_time(settings['analysis_start'])} to "
+                    f"{self._format_gui_time(settings['analysis_end'])} UTC"
+                ),
+                colorbar_label=(
+                    "Maximum standardized ULF enhancement, Zmax (σ above background)"
+                ),
+                value_format=lambda value: f"{value:.2f}",
+                cmap="magma",
+                footer=(
+                    "Zmax = max[(P(t) − μbg)/σbg] in the onset-analysis interval; "
+                    "stations with insufficient background data or invalid/zero σbg are excluded."
+                ),
+            )
+            self.pi2_status_var.set(
+                f"Created onset-delay and standardized-enhancement maps; "
+                f"Zmax used {len(valid)} station(s)."
+            )
+        except Exception as exc:
+            viewer.messagebox.showerror("Standardized ULF Enhancement", str(exc))
+
+    # ------------------------------------------------------------------
+    # Band-dominance ratio interface and calculation
+    # ------------------------------------------------------------------
+
+    def _build_right_panel(self, parent) -> None:
+        super()._build_right_panel(parent)
+        frame = self._find_label_frame(parent, "Pulsation analysis")
+        if frame is None:
+            return
+        viewer.ttk.Button(
+            frame,
+            text="Band dominance ratio",
+            command=self.open_band_dominance_ratio_window,
+        ).grid(row=2, column=3, sticky="ew", padx=(4, 0), pady=(6, 0))
+
+    def open_band_dominance_ratio_window(self) -> None:
+        if self.ulf_ratio_window is not None:
+            try:
+                if self.ulf_ratio_window.winfo_exists():
+                    self.ulf_ratio_window.deiconify()
+                    self.ulf_ratio_window.lift()
+                    return
+            except Exception:
+                pass
+        try:
+            start, end = self._plot_interval()
+        except ValueError as exc:
+            viewer.messagebox.showerror("Band dominance ratio", str(exc))
+            return
+        duration = (end - start).total_seconds()
+        quiet_end = start + timedelta(seconds=max(1.0, 0.20 * duration))
+        analysis_start = quiet_end
+        midpoint = analysis_start + (end - analysis_start) / 2
+
+        tk, ttk = viewer.tk, viewer.ttk
+        window = tk.Toplevel(self.root)
+        window.title("ULF Band-Dominance Ratio")
+        window.geometry("720x720")
+        window.minsize(650, 650)
+        self.ulf_ratio_window = window
+        body = ttk.Frame(window, padding=10)
+        body.pack(fill=tk.BOTH, expand=True)
+        variables = {
+            "preset": tk.StringVar(value=next(iter(self.RATIO_PRESETS))),
+            "a_min": tk.StringVar(value="24"),
+            "a_max": tk.StringVar(value="96"),
+            "b_min": tk.StringVar(value="150"),
+            "b_max": tk.StringVar(value="600"),
+            "direction": tk.StringVar(value="A/B"),
+            "quiet_start": tk.StringVar(value=self._format_gui_time(start)),
+            "quiet_end": tk.StringVar(value=self._format_gui_time(quiet_end)),
+            "analysis_start": tk.StringVar(value=self._format_gui_time(analysis_start)),
+            "analysis_end": tk.StringVar(value=self._format_gui_time(end)),
+            "statistic": tk.StringVar(value="Maximum ratio in analysis interval"),
+            "selected_time": tk.StringVar(value=self._format_gui_time(midpoint)),
+            "log10": tk.BooleanVar(value=False),
+        }
+        ttk.Label(body, text="Preset").grid(row=0, column=0, sticky="w", pady=3)
+        preset_box = ttk.Combobox(
+            body, textvariable=variables["preset"],
+            values=tuple(self.RATIO_PRESETS), state="readonly", width=36,
+        )
+        preset_box.grid(row=0, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=3)
+
+        def apply_preset(*_args) -> None:
+            values = self.RATIO_PRESETS.get(variables["preset"].get())
+            if values is None:
+                return
+            for key, value in zip(("a_min", "a_max", "b_min", "b_max"), values):
+                variables[key].set(f"{value:g}")
+
+        preset_box.bind("<<ComboboxSelected>>", apply_preset)
+        band_fields = (
+            ("Band A minimum period (s)", "a_min"),
+            ("Band A maximum period (s)", "a_max"),
+            ("Band B minimum period (s)", "b_min"),
+            ("Band B maximum period (s)", "b_max"),
+        )
+        for row, (label, key) in enumerate(band_fields, start=1):
+            ttk.Label(body, text=label).grid(row=row, column=0, sticky="w", pady=3)
+            ttk.Entry(body, textvariable=variables[key], width=14).grid(
+                row=row, column=1, sticky="w", padx=(8, 18), pady=3
+            )
+        ttk.Label(body, text="Ratio direction").grid(row=5, column=0, sticky="w", pady=3)
+        direction = ttk.Frame(body)
+        direction.grid(row=5, column=1, columnspan=2, sticky="w", padx=(8, 0))
+        ttk.Radiobutton(
+            direction, text="A/B", value="A/B", variable=variables["direction"]
+        ).pack(side=tk.LEFT)
+        ttk.Radiobutton(
+            direction, text="B/A", value="B/A", variable=variables["direction"]
+        ).pack(side=tk.LEFT, padx=(12, 0))
+
+        time_fields = (
+            ("Background start (UTC)", "quiet_start"),
+            ("Background end (UTC)", "quiet_end"),
+            ("Analysis start (UTC)", "analysis_start"),
+            ("Analysis end (UTC)", "analysis_end"),
+        )
+        for row, (label, key) in enumerate(time_fields, start=6):
+            ttk.Label(body, text=label).grid(row=row, column=0, sticky="w", pady=3)
+            ttk.Entry(body, textvariable=variables[key], width=24).grid(
+                row=row, column=1, columnspan=2, sticky="w", padx=(8, 0), pady=3
+            )
+        ttk.Label(body, text="Mapped value").grid(row=10, column=0, sticky="w", pady=3)
+        ttk.Combobox(
+            body, textvariable=variables["statistic"],
+            values=tuple(self.RATIO_STATISTICS), state="readonly", width=43,
+        ).grid(row=10, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=3)
+        ttk.Label(body, text="Selected time (UTC)").grid(row=11, column=0, sticky="w", pady=3)
+        ttk.Entry(body, textvariable=variables["selected_time"], width=24).grid(
+            row=11, column=1, columnspan=2, sticky="w", padx=(8, 0), pady=3
+        )
+        ttk.Checkbutton(
+            body, text="Display log10(power ratio)", variable=variables["log10"]
+        ).grid(row=12, column=0, columnspan=3, sticky="w", pady=(8, 3))
+        ttk.Label(
+            body,
+            text=(
+                "Both bands use the causal horizontal Butterworth band-power calculation. "
+                "The denominator must exceed its background mean + 2σ floor. For the "
+                "onset-time option, onset is detected independently in Band A using the "
+                "existing 2σ, 32 s sustained-crossing rule. In the log10 display, 0 means "
+                "equal power, positive values mean numerator-band dominance, and negative "
+                "values mean denominator-band dominance."
+            ),
+            wraplength=660,
+            foreground="#555555",
+        ).grid(row=13, column=0, columnspan=4, sticky="w", pady=(8, 4))
+        status = tk.StringVar(value="Select at least three stations on the map.")
+        ttk.Label(body, textvariable=status, foreground="#444444", wraplength=650).grid(
+            row=14, column=0, columnspan=4, sticky="w", pady=(6, 4)
+        )
+        body.columnconfigure(3, weight=1)
+
+        def create_map() -> None:
+            try:
+                settings = self._parse_ratio_settings(variables)
+                self._create_band_dominance_ratio_map(settings, status)
+            except Exception as exc:
+                viewer.messagebox.showerror(
+                    "Band dominance ratio", str(exc), parent=window
+                )
+
+        buttons = ttk.Frame(body)
+        buttons.grid(row=15, column=0, columnspan=4, sticky="e", pady=(10, 0))
+        ttk.Button(buttons, text="Close", command=lambda: close()).pack(side=tk.RIGHT)
+        ttk.Button(buttons, text="Create contour map", command=create_map).pack(
+            side=tk.RIGHT, padx=(0, 6)
+        )
+
+        def close() -> None:
+            self.ulf_ratio_window = None
+            window.destroy()
+
+        window.protocol("WM_DELETE_WINDOW", close)
+
+    def _parse_ratio_settings(self, variables: dict[str, Any]) -> dict[str, Any]:
+        settings = {
+            "a_min": float(variables["a_min"].get()),
+            "a_max": float(variables["a_max"].get()),
+            "b_min": float(variables["b_min"].get()),
+            "b_max": float(variables["b_max"].get()),
+            "direction": variables["direction"].get(),
+            "quiet_start": self._parse_gui_datetime(
+                variables["quiet_start"].get(), "Background start"
+            ),
+            "quiet_end": self._parse_gui_datetime(
+                variables["quiet_end"].get(), "Background end"
+            ),
+            "analysis_start": self._parse_gui_datetime(
+                variables["analysis_start"].get(), "Analysis start"
+            ),
+            "analysis_end": self._parse_gui_datetime(
+                variables["analysis_end"].get(), "Analysis end"
+            ),
+            "statistic": self.RATIO_STATISTICS[variables["statistic"].get()],
+            "log10": bool(variables["log10"].get()),
+        }
+        for prefix in ("a", "b"):
+            low, high = settings[f"{prefix}_min"], settings[f"{prefix}_max"]
+            if not np.isfinite(low) or not np.isfinite(high) or low <= 0 or high <= low:
+                raise ValueError(
+                    f"Band {prefix.upper()} periods must be positive with minimum < maximum."
+                )
+        if settings["quiet_end"] <= settings["quiet_start"]:
+            raise ValueError("Background end must be later than background start.")
+        if settings["analysis_end"] <= settings["analysis_start"]:
+            raise ValueError("Analysis end must be later than analysis start.")
+        if max(settings["quiet_start"], settings["analysis_start"]) < min(
+            settings["quiet_end"], settings["analysis_end"]
+        ):
+            raise ValueError("Background and analysis intervals must not overlap.")
+        max_period = max(settings["a_max"], settings["b_max"])
+        if (settings["quiet_end"] - settings["quiet_start"]).total_seconds() < 3 * max_period:
+            raise ValueError(
+                f"The background interval must span at least three maximum periods "
+                f"({3*max_period:g} s)."
+            )
+        if settings["statistic"] == "selected":
+            selected_time = self._parse_gui_datetime(
+                variables["selected_time"].get(), "Selected ratio time"
+            )
+            if not settings["analysis_start"] <= selected_time <= settings["analysis_end"]:
+                raise ValueError("Selected ratio time must fall in the analysis interval.")
+            settings["selected_time"] = selected_time
+        return settings
+
+    def _station_band_ratio_result(
+        self, station_index: int, settings: dict[str, Any]
+    ) -> dict[str, Any]:
+        if self.data is None:
+            raise ValueError("No magnetic data are loaded.")
+        all_times = self._time_array_ns(self.data.times)
+        available_start = self._datetime64_to_datetime(all_times[0])
+        available_end = self._datetime64_to_datetime(all_times[-1])
+        combined_start = min(settings["quiet_start"], settings["analysis_start"])
+        combined_end = max(settings["quiet_end"], settings["analysis_end"])
+        padding = 3.0 * max(settings["a_max"], settings["b_max"])
+        load_start = max(available_start, combined_start - timedelta(seconds=padding))
+        load_end = min(available_end, combined_end + timedelta(seconds=padding))
+        times, components, cadence, _labels, coordinate_name = (
+            self._prepare_station_timeseries(station_index, load_start, load_end)
+        )
+        power_a, a_min, a_max, _smooth_a = self._causal_ulf_band_power(
+            components[:, :2], cadence, settings["a_min"], settings["a_max"]
+        )
+        power_b, b_min, b_max, _smooth_b = self._causal_ulf_band_power(
+            components[:, :2], cadence, settings["b_min"], settings["b_max"]
+        )
+        quiet_start = np.datetime64(settings["quiet_start"].replace(tzinfo=None), "ns")
+        quiet_end = np.datetime64(settings["quiet_end"].replace(tzinfo=None), "ns")
+        analysis_start = np.datetime64(settings["analysis_start"].replace(tzinfo=None), "ns")
+        analysis_end = np.datetime64(settings["analysis_end"].replace(tzinfo=None), "ns")
+        quiet_mask = (times >= quiet_start) & (times <= quiet_end)
+        analysis_mask = (times >= analysis_start) & (times <= analysis_end)
+        if np.count_nonzero(analysis_mask) < 2:
+            raise ValueError("The analysis interval contains too few samples.")
+
+        if settings["direction"] == "A/B":
+            numerator, denominator = power_a, power_b
+            denominator_max_period = b_max
+        else:
+            numerator, denominator = power_b, power_a
+            denominator_max_period = a_max
+        background_denominator = np.asarray(denominator[quiet_mask], dtype=float)
+        background_denominator = background_denominator[
+            np.isfinite(background_denominator)
+        ]
+        minimum_background = max(8, int(round(3.0 * denominator_max_period / cadence)))
+        if len(background_denominator) < minimum_background:
+            raise ValueError("Too few denominator-band background samples.")
+        denominator_mean = float(np.mean(background_denominator))
+        denominator_std = float(np.std(background_denominator, ddof=1))
+        if not np.isfinite(denominator_mean) or not np.isfinite(denominator_std):
+            raise ValueError("Invalid denominator-band background statistics.")
+        denominator_floor = denominator_mean + 2.0 * denominator_std
+        denominator_floor = max(
+            denominator_floor,
+            np.finfo(float).eps * max(1.0, float(np.nanmax(background_denominator))),
+        )
+        ratio = np.full(len(times), np.nan, dtype=float)
+        valid = (
+            analysis_mask
+            & np.isfinite(numerator)
+            & np.isfinite(denominator)
+            & (numerator >= 0.0)
+            & (denominator > denominator_floor)
+        )
+        ratio[valid] = numerator[valid] / denominator[valid]
+        valid_analysis = ratio[analysis_mask]
+        valid_analysis = valid_analysis[np.isfinite(valid_analysis)]
+        if not len(valid_analysis):
+            raise ValueError("No ratios survived the denominator background/noise floor.")
+
+        statistic = settings["statistic"]
+        sample_time = None
+        if statistic == "maximum":
+            mapped_value = float(np.max(valid_analysis))
+        elif statistic == "median":
+            mapped_value = float(np.median(valid_analysis))
+        elif statistic == "selected":
+            target = np.datetime64(settings["selected_time"].replace(tzinfo=None), "ns")
+            local = int(np.argmin(np.abs(times.astype(np.int64) - target.astype(np.int64))))
+            mapped_value = float(ratio[local])
+            sample_time = times[local]
+        else:
+            quiet_a = np.asarray(power_a[quiet_mask], dtype=float)
+            quiet_a = quiet_a[np.isfinite(quiet_a)]
+            minimum_a = max(8, int(round(3.0 * a_max / cadence)))
+            if len(quiet_a) < minimum_a:
+                raise ValueError("Too few Band-A background samples for onset detection.")
+            onset_threshold = float(np.mean(quiet_a)) + 2.0 * float(
+                np.std(quiet_a, ddof=1)
+            )
+            search_indices = np.flatnonzero(analysis_mask)
+            persistence_samples = max(1, int(np.ceil(32.0 / cadence)))
+            local_onset = self._first_sustained_threshold_crossing(
+                power_a[analysis_mask], onset_threshold, persistence_samples
+            )
+            if local_onset is None:
+                raise ValueError("No sustained Band-A ULF onset was detected.")
+            sample_index = int(search_indices[int(local_onset)])
+            mapped_value = float(ratio[sample_index])
+            sample_time = times[sample_index]
+        if not np.isfinite(mapped_value) or mapped_value <= 0.0:
+            raise ValueError("The selected mapped ratio is invalid or masked.")
+        if settings["log10"]:
+            mapped_value = float(np.log10(mapped_value))
+        return {
+            "station_index": int(station_index),
+            "value": mapped_value,
+            "sample_time": sample_time,
+            "denominator_floor": denominator_floor,
+            "coordinate_name": coordinate_name,
+            "effective_a": (a_min, a_max),
+            "effective_b": (b_min, b_max),
+        }
+
+    def _create_band_dominance_ratio_map(self, settings, status_variable) -> None:
+        self._require_scipy()
+        selected = self._selected_spatial_station_indices(
+            3, "Band-dominance ratio map"
+        )
+        results: list[dict[str, Any]] = []
+        failures: list[str] = []
+        self._begin_pulsation_processing()
+        for number, station_index in enumerate(selected, start=1):
+            if self._pulsation_processing_cancelled():
+                status_variable.set("Band-ratio analysis stopped by user.")
+                return
+            code = str(self.data.station_codes[station_index])
+            status_variable.set(
+                f"Calculating band ratio at {code} ({number}/{len(selected)})…"
+            )
+            self.root.update_idletasks()
+            try:
+                results.append(self._station_band_ratio_result(station_index, settings))
+            except Exception as exc:
+                failures.append(f"{code}: {exc}")
+        if len(results) < 3:
+            message = (
+                f"Only {len(results)} station(s) produced valid ratios; at least three "
+                "are required."
+            )
+            if failures:
+                message += "\n\nFailures:\n" + "\n".join(failures[:10])
+            raise ValueError(message)
+
+        if settings["direction"] == "A/B":
+            numerator = (settings["a_min"], settings["a_max"])
+            denominator = (settings["b_min"], settings["b_max"])
+        else:
+            numerator = (settings["b_min"], settings["b_max"])
+            denominator = (settings["a_min"], settings["a_max"])
+        numerator_text = f"{numerator[0]:g}–{numerator[1]:g}"
+        denominator_text = f"{denominator[0]:g}–{denominator[1]:g}"
+        statistic_titles = {
+            "selected": f"ratio at {self._format_gui_time(settings['selected_time'])} UTC",
+            "maximum": "maximum ratio in the analysis interval",
+            "median": "median ratio in the analysis interval",
+            "onset": "ratio at each station's Band-A detected ULF onset",
+        }
+        if settings["log10"]:
+            colorbar = f"log10(P{numerator_text} / P{denominator_text})"
+            formatter = lambda value: f"{value:+.2f}"
+            cmap = "RdBu_r"
+        else:
+            colorbar = f"Power ratio P{numerator_text} / P{denominator_text}"
+            formatter = lambda value: f"{value:.2g}"
+            cmap = "viridis"
+        indices = np.asarray([item["station_index"] for item in results], dtype=int)
+        values = np.asarray([item["value"] for item in results], dtype=float)
+        self._create_ulf_scalar_contour_map(
+            indices,
+            values,
+            window_title="Band-Dominance Ratio contour map",
+            filename=(
+                f"ULF_band_dominance_{numerator[0]:g}-{numerator[1]:g}_over_"
+                f"{denominator[0]:g}-{denominator[1]:g}.png"
+            ),
+            map_title=(
+                f"ULF Band-Dominance Ratio: {numerator_text} s / {denominator_text} s\n"
+                f"{statistic_titles[settings['statistic']]}"
+            ),
+            colorbar_label=colorbar,
+            value_format=formatter,
+            cmap=cmap,
+            symmetric=bool(settings["log10"]),
+            footer=(
+                "Causal horizontal band powers; denominator samples must exceed "
+                "background mean + 2σ. Thin-plate interpolation with convex-hull masking."
+            ),
+        )
+        status_variable.set(
+            f"Created band-dominance map from {len(results)}/{len(selected)} station(s)."
+        )
+        self.pi2_status_var.set(status_variable.get())
+        if failures:
+            viewer.messagebox.showwarning(
+                "Band dominance ratio notes",
+                "Some stations were excluded:\n" + "\n".join(failures[:10]),
+            )
+
+
+class _ULFDiagnostics(_SolarTimingAndULFMaps):
+    """ULF onset, band-ratio, and stack-plot refinements."""
+
+    def __init__(self, initial_file: Optional[str] = None) -> None:
+        self._manual_stack_solar_only = False
+        super().__init__(initial_file=initial_file)
+
+    # ------------------------------------------------------------------
+    # Solar source controls: fixed shifts entered in minutes
+    # ------------------------------------------------------------------
+
+    def open_solar_wind_window(self) -> None:
+        existed = self.solar_wind_window is not None
+        # Build the v9 source row directly, avoiding v10's separate seconds row.
+        _MultiSourceSolar.open_solar_wind_window(self)
+        if existed or self.solar_wind_window is None:
+            return
+        tk, ttk = viewer.tk, viewer.ttk
+        window = self.solar_wind_window
+        window.geometry("1500x900")
+        window.minsize(1180, 700)
+        # v7-v10 may be archived, but new solar products belong beside the
+        # active application and shared modules rather than in the archive.
+        self._omni_folder_var.set(str(_APPLICATION_ROOT / "solar_wind_data"))
+        actions = self._find_action_frame(window)
+        if actions is None:
+            return
+
+        source_checks: dict[str, Any] = {}
+        stack = list(actions.winfo_children())
+        while stack:
+            widget = stack.pop()
+            try:
+                text = str(widget.cget("text"))
+                if text == "ACE (propagated)":
+                    widget.configure(text="ACE")
+                    source_checks["ACE (propagated)"] = widget
+                elif text == "WIND (propagated)":
+                    widget.configure(text="WIND")
+                    source_checks["WIND (propagated)"] = widget
+            except Exception:
+                pass
+            try:
+                stack.extend(widget.winfo_children())
+            except Exception:
+                pass
+
+        self._solar_shift_vars = {}
+        for source, label in (
+            ("ACE (propagated)", "ACE time shift (min)"),
+            ("WIND (propagated)", "WIND time shift (min)"),
+        ):
+            check = source_checks.get(source)
+            if check is None:
+                continue
+            parent = check.master
+            label_widget = ttk.Label(parent, text=label)
+            label_widget.pack(side=tk.LEFT, padx=(5, 3), after=check)
+            variable = tk.StringVar(
+                value=f"{self._solar_shift_seconds.get(source, 0.0) / 60.0:g}"
+            )
+            self._solar_shift_vars[source] = variable
+            entry = ttk.Entry(parent, textvariable=variable, width=7)
+            entry.pack(side=tk.LEFT, padx=(0, 7), after=label_widget)
+            variable.trace_add(
+                "write",
+                lambda *_args, selected=source: self._solar_shift_changed(selected),
+            )
+        self._omni_status_var.set(
+            "ACE and WIND use unmodified data on their observation-time grids. "
+            "Optional fixed shifts are in minutes; positive values move timestamps "
+            "forward and negative values move them backward."
+        )
+
+    def _solar_shift_changed(self, source: str) -> None:
+        variable = self._solar_shift_vars.get(source)
+        if variable is None:
+            return
+        try:
+            minutes = float(variable.get().strip())
+            if not np.isfinite(minutes):
+                raise ValueError
+        except ValueError:
+            return
+        # v10's timestamp renderer stores fixed offsets internally in seconds.
+        self._solar_shift_seconds[source] = minutes * 60.0
+        self._refresh_solar_wind_preview()
+        for figure in list(getattr(self, "_figure_canvases", {})):
+            if getattr(figure, "_exploremag_omni_config", None):
+                self._apply_figure_omni(figure)
+
+    # ------------------------------------------------------------------
+    # Manual station stacks: only explicitly requested solar parameters
+    # ------------------------------------------------------------------
+
+    def _selected_omni_groups(
+        self, selected_names: Optional[list[str]] = None
+    ) -> list[tuple[str, list[str]]]:
+        groups = super()._selected_omni_groups(selected_names)
+        if self._manual_stack_solar_only:
+            groups = [item for item in groups if item[0] != "propagation"]
+        return groups
+
+    def _rebuild_manual_stackplot(self) -> None:
+        self._manual_stack_solar_only = True
+        try:
+            super()._rebuild_manual_stackplot()
+        finally:
+            self._manual_stack_solar_only = False
+
+    # ------------------------------------------------------------------
+    # ULF onset map: scored star and lower-right onset-time annotation
+    # ------------------------------------------------------------------
+
+    def _station_ulf_onset_result(
+        self, station_index: int, settings: dict[str, Any]
+    ) -> dict[str, Any]:
+        result = super()._station_ulf_onset_result(station_index, settings)
+        result["onset_score"] = np.nan
+        result["z_max_time"] = None
+        onset_time = result.get("onset_time")
+        quiet_mean = float(result.get("quiet_mean", np.nan))
+        quiet_std = float(result.get("quiet_std", np.nan))
+        if (
+            np.isfinite(float(result.get("z_max", np.nan)))
+            and np.isfinite(quiet_mean)
+            and np.isfinite(quiet_std)
+            and quiet_std > 0.0
+        ):
+            times = np.asarray(result["times"], dtype="datetime64[ns]")
+            start64 = np.datetime64(
+                settings["analysis_start"].replace(tzinfo=None), "ns"
+            )
+            end64 = np.datetime64(
+                settings["analysis_end"].replace(tzinfo=None), "ns"
+            )
+            analysis_indices = np.flatnonzero(
+                (times >= start64) & (times <= end64)
+            )
+            power = np.asarray(result["band_power"], dtype=float)
+            z_values = (power[analysis_indices] - quiet_mean) / quiet_std
+            finite_local = np.flatnonzero(np.isfinite(z_values))
+            if len(finite_local):
+                maximum_local = int(
+                    finite_local[np.argmax(z_values[finite_local])]
+                )
+                result["z_max_time"] = times[
+                    int(analysis_indices[maximum_local])
+                ]
+        if (
+            onset_time is not None
+            and np.isfinite(quiet_mean)
+            and np.isfinite(quiet_std)
+            and quiet_std > 0.0
+        ):
+            times = np.asarray(result["times"], dtype="datetime64[ns]")
+            onset64 = np.asarray(onset_time).astype("datetime64[ns]")
+            sample = int(np.argmin(np.abs(times.astype(np.int64) - onset64.astype(np.int64))))
+            onset_power = float(np.asarray(result["band_power"], dtype=float)[sample])
+            if np.isfinite(onset_power):
+                result["onset_score"] = (onset_power - quiet_mean) / quiet_std
+        return result
+
+    def _decorate_ulf_onset_map(self, figure) -> None:
+        if self.data is None or not figure.axes:
+            return
+        detected = [
+            result for result in self._captured_ulf_results
+            if result.get("onset_time") is not None
+        ]
+        if not detected:
+            return
+        axis = figure.axes[0]
+        earliest = min(
+            np.asarray(result["onset_time"]).astype("datetime64[ns]")
+            for result in detected
+        )
+        earliest_datetime = self._datetime64_to_datetime(earliest)
+        scored = [
+            result for result in detected
+            if np.isfinite(float(result.get("onset_score", np.nan)))
+        ]
+        annotation = (
+            "Detected onset time\n"
+            f"{self._format_gui_time(earliest_datetime)} UTC"
+        )
+        if not scored:
+            axis.text(
+                0.985, 0.02, annotation, transform=axis.transAxes,
+                ha="right", va="bottom", fontsize=9, fontweight="bold",
+                bbox=dict(facecolor="white", edgecolor="0.35", alpha=0.86, pad=4),
+                zorder=30,
+            )
+            return
+
+        best = max(scored, key=lambda item: float(item["onset_score"]))
+        best_index = int(best["station_index"])
+        best_code = str(self.data.station_codes[best_index])
+        best_score = float(best["onset_score"])
+        best_time = self._datetime64_to_datetime(
+            np.asarray(best["onset_time"]).astype("datetime64[ns]")
+        )
+        annotation += (
+            f"\nHighest onset score: {best_code} ({best_score:.2f}σ)"
+            f"\nStation onset: {self._format_gui_time(best_time)} UTC"
+        )
+        axis.text(
+            0.985, 0.02, annotation, transform=axis.transAxes,
+            ha="right", va="bottom", fontsize=9, fontweight="bold",
+            bbox=dict(facecolor="white", edgecolor="0.35", alpha=0.86, pad=4),
+            zorder=30,
+        )
+
+        # Replace the inherited earliest-station star while leaving the station
+        # scatter and contour collections untouched.
+        for collection in list(axis.collections):
+            get_sizes = getattr(collection, "get_sizes", None)
+            if not callable(get_sizes):
+                continue
+            sizes = np.asarray(get_sizes(), dtype=float)
+            if sizes.size == 1 and np.isclose(sizes[0], 260.0):
+                collection.remove()
+
+        latitude = float(self.data.glat[best_index])
+        longitude = float(viewer.normalize_longitude(self.data.glon[best_index]))
+        star_options = dict(
+            marker="*", s=310, facecolors="#ffd92f", edgecolors="black",
+            linewidths=1.4, zorder=25,
+        )
+        if viewer.HAS_CARTOPY and hasattr(axis, "projection"):
+            x_value = longitude
+            star_options["transform"] = viewer.ccrs.PlateCarree()
+        else:
+            finite = np.isfinite(self.data.glon)
+            all_lons = np.asarray(
+                viewer.normalize_longitude(self.data.glon[finite]), dtype=float
+            )
+            center_lon, _relative, _span = viewer.choose_longitude_window(all_lons)
+            x_value = float(viewer.normalize_longitude(longitude - center_lon))
+        axis.scatter([x_value], [latitude], **star_options)
+
+    def _decorate_standardized_enhancement_map(self, figure) -> None:
+        if self.data is None or not figure.axes:
+            return
+        timed = [
+            result for result in self._captured_ulf_results
+            if np.isfinite(float(result.get("z_max", np.nan)))
+            and result.get("z_max_time") is not None
+        ]
+        if not timed:
+            return
+        best = max(timed, key=lambda item: float(item["z_max"]))
+        best_index = int(best["station_index"])
+        best_code = str(self.data.station_codes[best_index])
+        best_value = float(best["z_max"])
+        best_time64 = np.asarray(best["z_max_time"]).astype("datetime64[ns]")
+        best_time = self._datetime64_to_datetime(best_time64)
+        all_times = sorted(
+            np.asarray(result["z_max_time"]).astype("datetime64[ns]")
+            for result in timed
+        )
+        first_time = self._datetime64_to_datetime(all_times[0])
+        last_time = self._datetime64_to_datetime(all_times[-1])
+        annotation = (
+            "Maximum enhancement timing\n"
+            f"Highest Zmax: {best_code} ({best_value:.2f}σ)\n"
+            f"{self._format_gui_time(best_time)} UTC\n"
+            "Station Zmax span:\n"
+            f"{self._format_gui_time(first_time)} to "
+            f"{self._format_gui_time(last_time)} UTC"
+        )
+        figure.axes[0].text(
+            0.985,
+            0.02,
+            annotation,
+            transform=figure.axes[0].transAxes,
+            ha="right",
+            va="bottom",
+            fontsize=9,
+            fontweight="bold",
+            bbox=dict(facecolor="white", edgecolor="0.35", alpha=0.86, pad=4),
+            zorder=30,
+        )
+
+    def _new_figure_window(self, title, figure, default_filename, **kwargs) -> None:
+        lower_title = str(title).strip().lower()
+        if lower_title == "ulf onset contour map":
+            self._decorate_ulf_onset_map(figure)
+        elif lower_title == "standardized ulf enhancement":
+            self._decorate_standardized_enhancement_map(figure)
+        super()._new_figure_window(title, figure, default_filename, **kwargs)
+
+    # ------------------------------------------------------------------
+    # Band-ratio settings: complete time information for every mode
+    # ------------------------------------------------------------------
+
+    def open_band_dominance_ratio_window(self) -> None:
+        super().open_band_dominance_ratio_window()
+        window = self.ulf_ratio_window
+        if window is None:
+            return
+        stack = list(window.winfo_children())
+        while stack:
+            widget = stack.pop()
+            try:
+                text = str(widget.cget("text"))
+                if "background mean + 2σ floor" in text:
+                    widget.configure(
+                        text=text.replace(
+                            "background mean + 2σ floor",
+                            "near-zero floor (5% of median positive background power)",
+                        )
+                    )
+            except Exception:
+                pass
+            try:
+                stack.extend(widget.winfo_children())
+            except Exception:
+                pass
+
+    def _parse_ratio_settings(self, variables: dict[str, Any]) -> dict[str, Any]:
+        statistic_label = variables["statistic"].get()
+        statistic = self.RATIO_STATISTICS.get(statistic_label)
+        if statistic is None:
+            raise ValueError("Choose a valid band-ratio mapped value.")
+        analysis_start = self._parse_gui_datetime(
+            variables["analysis_start"].get(), "Analysis start"
+        )
+        analysis_end = self._parse_gui_datetime(
+            variables["analysis_end"].get(), "Analysis end"
+        )
+        if analysis_end <= analysis_start:
+            raise ValueError("Analysis end must be later than analysis start.")
+        midpoint = analysis_start + (analysis_end - analysis_start) / 2
+
+        if statistic == "selected" and not variables["selected_time"].get().strip():
+            variables["selected_time"].set(self._format_gui_time(midpoint))
+        settings = super()._parse_ratio_settings(variables)
+        # Non-selected modes do not consume this time numerically, but carrying
+        # a valid value prevents eager title construction from raising a key error.
+        settings.setdefault("selected_time", midpoint)
+        if statistic == "selected":
+            selected_time = settings["selected_time"]
+            if not analysis_start <= selected_time <= analysis_end:
+                raise ValueError(
+                    "Selected ratio time must be within the analysis interval "
+                    f"({self._format_gui_time(analysis_start)} to "
+                    f"{self._format_gui_time(analysis_end)} UTC)."
+                )
+        return settings
+
+    def _station_band_ratio_result(
+        self, station_index: int, settings: dict[str, Any]
+    ) -> dict[str, Any]:
+        if settings.get("statistic") == "selected" and not isinstance(
+            settings.get("selected_time"), type(settings.get("analysis_start"))
+        ):
+            raise ValueError(
+                "Selected-time ratio mode requires a valid selected UTC time."
+            )
+        if self.data is None:
+            raise ValueError("No magnetic data are loaded.")
+        all_times = self._time_array_ns(self.data.times)
+        available_start = self._datetime64_to_datetime(all_times[0])
+        available_end = self._datetime64_to_datetime(all_times[-1])
+        combined_start = min(settings["quiet_start"], settings["analysis_start"])
+        combined_end = max(settings["quiet_end"], settings["analysis_end"])
+        padding = 3.0 * max(settings["a_max"], settings["b_max"])
+        load_start = max(available_start, combined_start - timedelta(seconds=padding))
+        load_end = min(available_end, combined_end + timedelta(seconds=padding))
+        times, components, cadence, _labels, coordinate_name = (
+            self._prepare_station_timeseries(station_index, load_start, load_end)
+        )
+        power_a, a_min, a_max, smooth_a = self._causal_ulf_band_power(
+            components[:, :2], cadence, settings["a_min"], settings["a_max"]
+        )
+        power_b, b_min, b_max, smooth_b = self._causal_ulf_band_power(
+            components[:, :2], cadence, settings["b_min"], settings["b_max"]
+        )
+        quiet_start = np.datetime64(settings["quiet_start"].replace(tzinfo=None), "ns")
+        quiet_end = np.datetime64(settings["quiet_end"].replace(tzinfo=None), "ns")
+        analysis_start = np.datetime64(settings["analysis_start"].replace(tzinfo=None), "ns")
+        analysis_end = np.datetime64(settings["analysis_end"].replace(tzinfo=None), "ns")
+        quiet_mask = (times >= quiet_start) & (times <= quiet_end)
+        analysis_mask = (times >= analysis_start) & (times <= analysis_end)
+        if np.count_nonzero(analysis_mask) < 2:
+            raise ValueError("The analysis interval contains too few samples.")
+
+        if settings["direction"] == "A/B":
+            numerator, denominator = power_a, power_b
+            denominator_max_period = b_max
+        else:
+            numerator, denominator = power_b, power_a
+            denominator_max_period = a_max
+        background_denominator = np.asarray(denominator[quiet_mask], dtype=float)
+        background_denominator = background_denominator[
+            np.isfinite(background_denominator)
+        ]
+        minimum_background = max(
+            8, int(round(3.0 * denominator_max_period / cadence))
+        )
+        if len(background_denominator) < minimum_background:
+            raise ValueError("Too few denominator-band background samples.")
+        positive_background = background_denominator[background_denominator > 0.0]
+        if not len(positive_background):
+            raise ValueError("The denominator band has no positive background power.")
+        background_median = float(np.median(positive_background))
+        if not np.isfinite(background_median) or background_median <= 0.0:
+            raise ValueError("Invalid denominator-band background power.")
+        denominator_floor = max(
+            0.05 * background_median,
+            np.finfo(float).eps
+            * max(1.0, float(np.nanmax(positive_background))),
+        )
+        ratio = np.full(len(times), np.nan, dtype=float)
+        valid = (
+            analysis_mask
+            & np.isfinite(numerator)
+            & np.isfinite(denominator)
+            & (numerator >= 0.0)
+            & (denominator > denominator_floor)
+        )
+        ratio[valid] = numerator[valid] / denominator[valid]
+        valid_indices = np.flatnonzero(np.isfinite(ratio))
+        if not len(valid_indices):
+            raise ValueError(
+                "No ratios survived the denominator background/noise floor."
+            )
+
+        # A selected instant or onset can fall on one masked power sample even
+        # though adjacent samples are valid. Use only a nearby valid sample
+        # within the causal smoothing scale; never bridge a longer masked gap.
+        tolerance_s = max(float(cadence), float(smooth_a), float(smooth_b))
+
+        def nearest_valid_ratio(target: np.datetime64, description: str):
+            target_ns = target.astype("datetime64[ns]").astype(np.int64)
+            distances_ns = np.abs(times[valid_indices].astype(np.int64) - target_ns)
+            nearest_local = int(np.argmin(distances_ns))
+            sample_index = int(valid_indices[nearest_local])
+            distance_s = float(distances_ns[nearest_local]) / 1.0e9
+            if distance_s > tolerance_s:
+                raise ValueError(
+                    f"The {description} is masked by the denominator noise floor, "
+                    f"and no valid ratio exists within {tolerance_s:g} s."
+                )
+            return float(ratio[sample_index]), times[sample_index]
+
+        statistic = settings["statistic"]
+        sample_time = None
+        if statistic == "maximum":
+            mapped_value = float(np.nanmax(ratio[analysis_mask]))
+        elif statistic == "median":
+            mapped_value = float(np.nanmedian(ratio[analysis_mask]))
+        elif statistic == "selected":
+            target = np.datetime64(settings["selected_time"].replace(tzinfo=None), "ns")
+            mapped_value, sample_time = nearest_valid_ratio(
+                target, "selected time"
+            )
+        elif statistic == "onset":
+            quiet_a = np.asarray(power_a[quiet_mask], dtype=float)
+            quiet_a = quiet_a[np.isfinite(quiet_a)]
+            minimum_a = max(8, int(round(3.0 * a_max / cadence)))
+            if len(quiet_a) < minimum_a:
+                raise ValueError("Too few Band-A background samples for onset detection.")
+            onset_threshold = float(np.mean(quiet_a)) + 2.0 * float(
+                np.std(quiet_a, ddof=1)
+            )
+            search_indices = np.flatnonzero(analysis_mask)
+            persistence_samples = max(1, int(np.ceil(32.0 / cadence)))
+            local_onset = self._first_sustained_threshold_crossing(
+                power_a[analysis_mask], onset_threshold, persistence_samples
+            )
+            if local_onset is None:
+                raise ValueError("No sustained Band-A ULF onset was detected.")
+            onset_index = int(search_indices[int(local_onset)])
+            mapped_value, sample_time = nearest_valid_ratio(
+                times[onset_index], "detected ULF onset time"
+            )
+        else:
+            raise ValueError(f"Unknown ratio statistic: {statistic}")
+        if not np.isfinite(mapped_value) or mapped_value <= 0.0:
+            raise ValueError("The mapped ratio is invalid after noise-floor masking.")
+        if settings["log10"]:
+            mapped_value = float(np.log10(mapped_value))
+        return {
+            "station_index": int(station_index),
+            "value": mapped_value,
+            "sample_time": sample_time,
+            "denominator_floor": denominator_floor,
+            "coordinate_name": coordinate_name,
+            "effective_a": (a_min, a_max),
+            "effective_b": (b_min, b_max),
+        }
+
+    def _create_band_dominance_ratio_map(self, settings, status_variable) -> None:
+        settings = dict(settings)
+        if "selected_time" not in settings:
+            settings["selected_time"] = (
+                settings["analysis_start"]
+                + (settings["analysis_end"] - settings["analysis_start"]) / 2
+            )
+        original_renderer = self._create_ulf_scalar_contour_map
+
+        def renderer(indices, values, **kwargs):
+            kwargs["footer"] = (
+                "Causal horizontal band powers; near-zero denominator samples below "
+                "5% of median positive background power are masked. Thin-plate "
+                "interpolation with convex-hull masking."
+            )
+            return original_renderer(indices, values, **kwargs)
+
+        self._create_ulf_scalar_contour_map = renderer
+        try:
+            super()._create_band_dominance_ratio_map(settings, status_variable)
+        finally:
+            self._create_ulf_scalar_contour_map = original_renderer
+
+
+class _BandDominanceDiagnostics(_ULFDiagnostics):
+    """Rmax timing and growth-phase-relative band-dominance diagnostics."""
+
+    def __init__(self, initial_file: Optional[str] = None) -> None:
+        self._band_dominance_vars: dict[str, Any] = {}
+        self._band_dominance_status_var = None
+        self._last_band_dominance_results: list[dict[str, Any]] = []
+        self._last_band_dominance_settings: dict[str, Any] = {}
+        super().__init__(initial_file=initial_file)
+
+    # ------------------------------------------------------------------
+    # One shared station calculation for legacy and new ratio diagnostics
+    # ------------------------------------------------------------------
+
+    def _station_band_ratio_products(
+        self, station_index: int, settings: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Return masked log-ratio products and all requested diagnostics."""
+        if self.data is None:
+            raise ValueError("No magnetic data are loaded.")
+        all_times = self._time_array_ns(self.data.times)
+        available_start = self._datetime64_to_datetime(all_times[0])
+        available_end = self._datetime64_to_datetime(all_times[-1])
+        intervals = [
+            (settings["quiet_start"], settings["quiet_end"]),
+            (settings["analysis_start"], settings["analysis_end"]),
+        ]
+        reference_start = settings.get("reference_start")
+        reference_end = settings.get("reference_end")
+        if reference_start is not None and reference_end is not None:
+            if reference_start < available_start or reference_end > available_end:
+                raise ValueError(
+                    "The pre-onset/reference interval lies outside this station's "
+                    "available data."
+                )
+            intervals.append((reference_start, reference_end))
+        combined_start = min(item[0] for item in intervals)
+        combined_end = max(item[1] for item in intervals)
+        padding = 3.0 * max(settings["a_max"], settings["b_max"])
+        load_start = max(available_start, combined_start - timedelta(seconds=padding))
+        load_end = min(available_end, combined_end + timedelta(seconds=padding))
+        times, components, cadence, _labels, coordinate_name = (
+            self._prepare_station_timeseries(station_index, load_start, load_end)
+        )
+        power_a, a_min, a_max, smooth_a = self._causal_ulf_band_power(
+            components[:, :2], cadence, settings["a_min"], settings["a_max"]
+        )
+        power_b, b_min, b_max, smooth_b = self._causal_ulf_band_power(
+            components[:, :2], cadence, settings["b_min"], settings["b_max"]
+        )
+        quiet_start64 = np.datetime64(
+            settings["quiet_start"].replace(tzinfo=None), "ns"
+        )
+        quiet_end64 = np.datetime64(
+            settings["quiet_end"].replace(tzinfo=None), "ns"
+        )
+        analysis_start64 = np.datetime64(
+            settings["analysis_start"].replace(tzinfo=None), "ns"
+        )
+        analysis_end64 = np.datetime64(
+            settings["analysis_end"].replace(tzinfo=None), "ns"
+        )
+        quiet_mask = (times >= quiet_start64) & (times <= quiet_end64)
+        analysis_mask = (times >= analysis_start64) & (times <= analysis_end64)
+        if np.count_nonzero(analysis_mask) < 2:
+            raise ValueError("The analysis interval contains too few samples.")
+
+        if settings["direction"] == "A/B":
+            numerator, denominator = power_a, power_b
+            denominator_max_period = b_max
+        else:
+            numerator, denominator = power_b, power_a
+            denominator_max_period = a_max
+        denominator_background = np.asarray(denominator[quiet_mask], dtype=float)
+        denominator_background = denominator_background[
+            np.isfinite(denominator_background) & (denominator_background > 0.0)
+        ]
+        minimum_background = max(
+            8, int(round(3.0 * denominator_max_period / cadence))
+        )
+        if len(denominator_background) < minimum_background:
+            raise ValueError("Too few denominator-band background samples.")
+        denominator_median = float(np.median(denominator_background))
+        if not np.isfinite(denominator_median) or denominator_median <= 0.0:
+            raise ValueError("Invalid denominator-band background power.")
+        denominator_floor = max(
+            0.05 * denominator_median,
+            np.finfo(float).eps
+            * max(1.0, float(np.nanmax(denominator_background))),
+        )
+
+        combined_background = np.asarray(
+            numerator[quiet_mask] + denominator[quiet_mask], dtype=float
+        )
+        combined_background = combined_background[
+            np.isfinite(combined_background) & (combined_background > 0.0)
+        ]
+        if len(combined_background) < 8:
+            raise ValueError("Too few absolute-power background samples.")
+        absolute_power_floor = max(
+            0.05 * float(np.median(combined_background)),
+            np.finfo(float).eps
+            * max(1.0, float(np.nanmax(combined_background))),
+        )
+
+        valid = (
+            np.isfinite(numerator)
+            & np.isfinite(denominator)
+            & (numerator >= 0.0)
+            & (denominator > denominator_floor)
+            & ((numerator + denominator) > absolute_power_floor)
+        )
+        log_ratio = np.full(len(times), np.nan, dtype=float)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            log_ratio[valid] = np.log10(numerator[valid] / denominator[valid])
+        analysis_indices = np.flatnonzero(analysis_mask & np.isfinite(log_ratio))
+        if not len(analysis_indices):
+            raise ValueError(
+                "No analysis ratios survived the denominator and absolute-power floors."
+            )
+        maximum_local = int(np.nanargmax(log_ratio[analysis_indices]))
+        maximum_index = int(analysis_indices[maximum_local])
+        r_max = float(log_ratio[maximum_index])
+        t_max = times[maximum_index]
+
+        r_pre = np.nan
+        delta_r_max = np.nan
+        if reference_start is not None and reference_end is not None:
+            reference_start64 = np.datetime64(
+                reference_start.replace(tzinfo=None), "ns"
+            )
+            reference_end64 = np.datetime64(reference_end.replace(tzinfo=None), "ns")
+            reference_mask = (
+                (times >= reference_start64)
+                & (times <= reference_end64)
+                & np.isfinite(log_ratio)
+            )
+            reference_values = log_ratio[reference_mask]
+            if len(reference_values) < 2:
+                raise ValueError(
+                    "The pre-onset/reference interval contains fewer than two valid "
+                    "masked band-ratio samples."
+                )
+            r_pre = float(np.nanmedian(reference_values))
+            delta_values = log_ratio[analysis_indices] - r_pre
+            if not np.any(np.isfinite(delta_values)):
+                raise ValueError("No finite ΔR samples exist in the analysis interval.")
+            delta_r_max = float(np.nanmax(delta_values))
+
+        onset_time = settings.get("substorm_onset")
+        t_max_minus_onset = np.nan
+        if onset_time is not None:
+            onset64 = np.datetime64(onset_time.replace(tzinfo=None), "ns")
+            t_max_minus_onset = float(
+                (t_max.astype(np.int64) - onset64.astype(np.int64)) / 60.0e9
+            )
+        return {
+            "station_index": int(station_index),
+            "times": times,
+            "power_a": power_a,
+            "power_b": power_b,
+            "log_ratio": log_ratio,
+            "analysis_mask": analysis_mask,
+            "quiet_mask": quiet_mask,
+            "cadence_s": float(cadence),
+            "smoothing_s": max(float(smooth_a), float(smooth_b)),
+            "coordinate_name": coordinate_name,
+            "effective_a": (a_min, a_max),
+            "effective_b": (b_min, b_max),
+            "denominator_floor": denominator_floor,
+            "absolute_power_floor": absolute_power_floor,
+            "r_max": r_max,
+            "t_max": t_max,
+            "t_max_minus_onset": t_max_minus_onset,
+            "r_pre": r_pre,
+            "delta_r_max": delta_r_max,
+        }
+
+    @staticmethod
+    def _nearest_valid_log_ratio(
+        products: dict[str, Any], target: np.datetime64, description: str
+    ) -> tuple[float, np.datetime64]:
+        times = np.asarray(products["times"], dtype="datetime64[ns]")
+        ratio = np.asarray(products["log_ratio"], dtype=float)
+        valid = np.flatnonzero(
+            np.asarray(products["analysis_mask"], dtype=bool) & np.isfinite(ratio)
+        )
+        if not len(valid):
+            raise ValueError("No valid ratios exist in the analysis interval.")
+        target_ns = target.astype("datetime64[ns]").astype(np.int64)
+        distances = np.abs(times[valid].astype(np.int64) - target_ns)
+        local = int(np.argmin(distances))
+        sample = int(valid[local])
+        distance_s = float(distances[local]) / 1.0e9
+        tolerance = max(
+            float(products["cadence_s"]), float(products["smoothing_s"])
+        )
+        if distance_s > tolerance:
+            raise ValueError(
+                f"The {description} is masked, and no valid ratio exists within "
+                f"{tolerance:g} s."
+            )
+        return float(ratio[sample]), times[sample]
+
+    def _station_band_ratio_result(
+        self, station_index: int, settings: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Preserve every legacy ratio mode using the shared products."""
+        products = self._station_band_ratio_products(station_index, settings)
+        statistic = settings["statistic"]
+        sample_time = None
+        if statistic == "maximum":
+            log_value = float(products["r_max"])
+            sample_time = products["t_max"]
+        elif statistic == "median":
+            values = products["log_ratio"][products["analysis_mask"]]
+            log_value = float(np.nanmedian(values))
+        elif statistic == "selected":
+            selected_time = settings.get("selected_time")
+            if not isinstance(selected_time, datetime):
+                raise ValueError(
+                    "Selected-time mode requires a valid selected UTC time."
+                )
+            log_value, sample_time = self._nearest_valid_log_ratio(
+                products,
+                np.datetime64(selected_time.replace(tzinfo=None), "ns"),
+                "selected time",
+            )
+        elif statistic == "onset":
+            power_a = np.asarray(products["power_a"], dtype=float)
+            quiet_a = power_a[products["quiet_mask"]]
+            quiet_a = quiet_a[np.isfinite(quiet_a)]
+            a_max = float(products["effective_a"][1])
+            minimum_a = max(
+                8, int(round(3.0 * a_max / products["cadence_s"]))
+            )
+            if len(quiet_a) < minimum_a:
+                raise ValueError("Too few Band-A background samples for onset detection.")
+            threshold = float(np.mean(quiet_a)) + 2.0 * float(
+                np.std(quiet_a, ddof=1)
+            )
+            search_indices = np.flatnonzero(products["analysis_mask"])
+            persistence = max(1, int(np.ceil(32.0 / products["cadence_s"])))
+            local_onset = self._first_sustained_threshold_crossing(
+                power_a[products["analysis_mask"]], threshold, persistence
+            )
+            if local_onset is None:
+                raise ValueError("No sustained Band-A ULF onset was detected.")
+            onset_index = int(search_indices[int(local_onset)])
+            log_value, sample_time = self._nearest_valid_log_ratio(
+                products, products["times"][onset_index], "detected ULF onset time"
+            )
+        else:
+            raise ValueError(f"Unknown ratio statistic: {statistic}")
+        mapped_value = log_value if settings["log10"] else float(10.0**log_value)
+        result = dict(products)
+        result.update(value=mapped_value, sample_time=sample_time)
+        return result
+
+    # ------------------------------------------------------------------
+    # Extended ULF Band Dominance interface
+    # ------------------------------------------------------------------
+
+    def _default_substorm_onset_text(self, start: datetime, end: datetime) -> str:
+        candidates = [
+            value for value in getattr(self, "selected_substorm_times", [])
+            if isinstance(value, datetime) and start <= value <= end
+        ]
+        return self._format_gui_time(min(candidates)) if candidates else ""
+
+    def open_band_dominance_ratio_window(self) -> None:
+        if self.ulf_ratio_window is not None:
+            try:
+                if self.ulf_ratio_window.winfo_exists():
+                    self.ulf_ratio_window.deiconify()
+                    self.ulf_ratio_window.lift()
+                    return
+            except Exception:
+                pass
+        try:
+            start, end = self._plot_interval()
+        except ValueError as exc:
+            viewer.messagebox.showerror("ULF Band Dominance", str(exc))
+            return
+        duration = (end - start).total_seconds()
+        quiet_end = start + timedelta(seconds=max(1.0, 0.20 * duration))
+        analysis_start = quiet_end
+        midpoint = analysis_start + (end - analysis_start) / 2
+        tk, ttk = viewer.tk, viewer.ttk
+        window = tk.Toplevel(self.root)
+        window.title("ULF Band Dominance")
+        window.geometry("850x900")
+        window.minsize(760, 780)
+        self.ulf_ratio_window = window
+        body = ttk.Frame(window, padding=10)
+        body.pack(fill=tk.BOTH, expand=True)
+        variables = {
+            "preset": tk.StringVar(value=next(iter(self.RATIO_PRESETS))),
+            "a_min": tk.StringVar(value="24"),
+            "a_max": tk.StringVar(value="96"),
+            "b_min": tk.StringVar(value="150"),
+            "b_max": tk.StringVar(value="600"),
+            "direction": tk.StringVar(value="A/B"),
+            "quiet_start": tk.StringVar(value=self._format_gui_time(start)),
+            "quiet_end": tk.StringVar(value=self._format_gui_time(quiet_end)),
+            "analysis_start": tk.StringVar(value=self._format_gui_time(analysis_start)),
+            "analysis_end": tk.StringVar(value=self._format_gui_time(end)),
+            "statistic": tk.StringVar(value="Maximum ratio in analysis interval"),
+            "selected_time": tk.StringVar(value=self._format_gui_time(midpoint)),
+            "log10": tk.BooleanVar(value=True),
+            "substorm_onset": tk.StringVar(
+                value=self._default_substorm_onset_text(start, end)
+            ),
+            "reference_start": tk.StringVar(value=self._format_gui_time(start)),
+            "reference_end": tk.StringVar(value=self._format_gui_time(quiet_end)),
+        }
+        self._band_dominance_vars = variables
+
+        ttk.Label(body, text="Preset").grid(row=0, column=0, sticky="w", pady=3)
+        preset_box = ttk.Combobox(
+            body, textvariable=variables["preset"],
+            values=tuple(self.RATIO_PRESETS), state="readonly", width=36,
+        )
+        preset_box.grid(row=0, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=3)
+
+        def apply_preset(*_args) -> None:
+            preset = self.RATIO_PRESETS.get(variables["preset"].get())
+            if preset is None:
+                return
+            for key, value in zip(("a_min", "a_max", "b_min", "b_max"), preset):
+                variables[key].set(f"{value:g}")
+
+        preset_box.bind("<<ComboboxSelected>>", apply_preset)
+        fields = (
+            ("Band A minimum period (s)", "a_min"),
+            ("Band A maximum period (s)", "a_max"),
+            ("Band B minimum period (s)", "b_min"),
+            ("Band B maximum period (s)", "b_max"),
+        )
+        for row, (label, key) in enumerate(fields, start=1):
+            ttk.Label(body, text=label).grid(row=row, column=0, sticky="w", pady=3)
+            ttk.Entry(body, textvariable=variables[key], width=14).grid(
+                row=row, column=1, sticky="w", padx=(8, 18), pady=3
+            )
+        ttk.Label(body, text="Ratio direction").grid(row=5, column=0, sticky="w", pady=3)
+        direction = ttk.Frame(body)
+        direction.grid(row=5, column=1, columnspan=2, sticky="w", padx=(8, 0))
+        for label in ("A/B", "B/A"):
+            ttk.Radiobutton(
+                direction, text=label, value=label, variable=variables["direction"]
+            ).pack(side=tk.LEFT, padx=(0, 12))
+
+        time_fields = (
+            ("Mask-background start (UTC)", "quiet_start"),
+            ("Mask-background end (UTC)", "quiet_end"),
+            ("Analysis start (UTC)", "analysis_start"),
+            ("Analysis end (UTC)", "analysis_end"),
+        )
+        for row, (label, key) in enumerate(time_fields, start=6):
+            ttk.Label(body, text=label).grid(row=row, column=0, sticky="w", pady=3)
+            ttk.Entry(body, textvariable=variables[key], width=24).grid(
+                row=row, column=1, columnspan=2, sticky="w", padx=(8, 0), pady=3
+            )
+
+        legacy = ttk.LabelFrame(body, text="Existing ratio map", padding=6)
+        legacy.grid(row=10, column=0, columnspan=4, sticky="ew", pady=(8, 4))
+        ttk.Combobox(
+            legacy, textvariable=variables["statistic"],
+            values=tuple(self.RATIO_STATISTICS), state="readonly", width=43,
+        ).pack(side=tk.LEFT)
+        ttk.Label(legacy, text="Selected time (UTC)").pack(side=tk.LEFT, padx=(10, 4))
+        ttk.Entry(legacy, textvariable=variables["selected_time"], width=21).pack(
+            side=tk.LEFT
+        )
+        ttk.Checkbutton(
+            legacy, text="log10", variable=variables["log10"]
+        ).pack(side=tk.LEFT, padx=(10, 0))
+
+        diagnostics = ttk.LabelFrame(
+            body, text="Substorm-onset diagnostics", padding=6
+        )
+        diagnostics.grid(row=11, column=0, columnspan=4, sticky="ew", pady=4)
+        diagnostic_fields = (
+            ("Optional substorm onset time", "substorm_onset"),
+            ("Pre-onset/reference start", "reference_start"),
+            ("Pre-onset/reference end", "reference_end"),
+        )
+        for row, (label, key) in enumerate(diagnostic_fields):
+            ttk.Label(diagnostics, text=label).grid(row=row, column=0, sticky="w", pady=2)
+            ttk.Entry(diagnostics, textvariable=variables[key], width=24).grid(
+                row=row, column=1, sticky="w", padx=(8, 0), pady=2
+            )
+        diagnostic_buttons = ttk.Frame(diagnostics)
+        diagnostic_buttons.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(7, 0))
+        ttk.Button(
+            diagnostic_buttons, text="Maximum band-dominance ratio",
+            command=lambda: self._run_band_dominance_diagnostic("maximum"),
+        ).pack(side=tk.LEFT, padx=(0, 5))
+        ttk.Button(
+            diagnostic_buttons, text="Time of maximum ratio",
+            command=lambda: self._run_band_dominance_diagnostic("time"),
+        ).pack(side=tk.LEFT, padx=5)
+        ttk.Button(
+            diagnostic_buttons,
+            text="Maximum change from pre-onset dominance (ΔRmax)",
+            command=lambda: self._run_band_dominance_diagnostic("delta"),
+        ).pack(side=tk.LEFT, padx=5)
+
+        ttk.Label(
+            body,
+            text=(
+                "R = log10(Pnumerator/Pdenominator). Rmax is an independent "
+                "event-window maximum at each station; mapped values need not be "
+                "simultaneous. Near-zero denominator and negligible absolute-power "
+                "samples are masked before all diagnostics."
+            ),
+            wraplength=790, foreground="#555555",
+        ).grid(row=12, column=0, columnspan=4, sticky="w", pady=(7, 3))
+        status = tk.StringVar(value="Select at least three stations on the map.")
+        self._band_dominance_status_var = status
+        ttk.Label(body, textvariable=status, wraplength=790, foreground="#444444").grid(
+            row=13, column=0, columnspan=4, sticky="w", pady=3
+        )
+
+        def close() -> None:
+            self.ulf_ratio_window = None
+            window.destroy()
+
+        buttons = ttk.Frame(body)
+        buttons.grid(row=14, column=0, columnspan=4, sticky="e", pady=(8, 0))
+        ttk.Button(buttons, text="Close", command=close).pack(side=tk.RIGHT)
+        ttk.Button(
+            buttons, text="Export last station diagnostics…",
+            command=self._export_band_dominance_results,
+        ).pack(side=tk.RIGHT, padx=(0, 6))
+        ttk.Button(
+            buttons, text="Create existing ratio map",
+            command=self._run_existing_band_ratio_map,
+        ).pack(side=tk.RIGHT, padx=(0, 6))
+        body.columnconfigure(3, weight=1)
+        window.protocol("WM_DELETE_WINDOW", close)
+
+    def _base_band_settings(self) -> dict[str, Any]:
+        if not self._band_dominance_vars:
+            raise ValueError("Open the ULF Band Dominance interface first.")
+        return self._parse_ratio_settings(self._band_dominance_vars)
+
+    def _optional_onset_time(self, settings: dict[str, Any]) -> Optional[datetime]:
+        text = self._band_dominance_vars["substorm_onset"].get().strip()
+        if not text:
+            return None
+        onset = self._parse_gui_datetime(text, "Substorm onset time")
+        data_times = self._time_array_ns(self.data.times)
+        available_start = self._datetime64_to_datetime(data_times[0])
+        available_end = self._datetime64_to_datetime(data_times[-1])
+        if onset < available_start or onset > available_end:
+            raise ValueError("Substorm onset time lies outside the available data.")
+        return onset
+
+    def _diagnostic_settings(self, diagnostic: str) -> dict[str, Any]:
+        settings = self._base_band_settings()
+        settings["substorm_onset"] = self._optional_onset_time(settings)
+        if diagnostic == "delta":
+            start_text = self._band_dominance_vars["reference_start"].get().strip()
+            end_text = self._band_dominance_vars["reference_end"].get().strip()
+            if not start_text or not end_text:
+                raise ValueError(
+                    "ΔRmax requires pre-onset/reference start and end times."
+                )
+            reference_start = self._parse_gui_datetime(
+                start_text, "Pre-onset/reference start"
+            )
+            reference_end = self._parse_gui_datetime(
+                end_text, "Pre-onset/reference end"
+            )
+            if reference_end <= reference_start:
+                raise ValueError(
+                    "Pre-onset/reference end must be later than its start."
+                )
+            onset = settings["substorm_onset"]
+            if onset is not None and reference_end > onset:
+                raise ValueError(
+                    "The pre-onset/reference interval must end no later than the "
+                    "supplied substorm onset."
+                )
+            data_times = self._time_array_ns(self.data.times)
+            available_start = self._datetime64_to_datetime(data_times[0])
+            available_end = self._datetime64_to_datetime(data_times[-1])
+            if reference_start < available_start or reference_end > available_end:
+                raise ValueError(
+                    "The pre-onset/reference interval lies outside the available data."
+                )
+            settings["reference_start"] = reference_start
+            settings["reference_end"] = reference_end
+        return settings
+
+    def _run_existing_band_ratio_map(self) -> None:
+        try:
+            settings = self._base_band_settings()
+            settings["substorm_onset"] = self._optional_onset_time(settings)
+            self._create_band_dominance_ratio_map(
+                settings, self._band_dominance_status_var
+            )
+        except Exception as exc:
+            viewer.messagebox.showerror(
+                "ULF Band Dominance", str(exc), parent=self.ulf_ratio_window
+            )
+
+    # ------------------------------------------------------------------
+    # New diagnostic maps and station-level export
+    # ------------------------------------------------------------------
+
+    def _run_band_dominance_diagnostic(self, diagnostic: str) -> None:
+        try:
+            settings = self._diagnostic_settings(diagnostic)
+            self._create_band_dominance_diagnostic_map(diagnostic, settings)
+        except Exception as exc:
+            viewer.messagebox.showerror(
+                "ULF Band Dominance", str(exc), parent=self.ulf_ratio_window
+            )
+
+    def _create_band_dominance_diagnostic_map(
+        self, diagnostic: str, settings: dict[str, Any]
+    ) -> None:
+        self._require_scipy()
+        selected = self._selected_spatial_station_indices(
+            3, "ULF Band Dominance diagnostic"
+        )
+        results: list[dict[str, Any]] = []
+        failures: list[str] = []
+        self._begin_pulsation_processing()
+        for number, station_index in enumerate(selected, start=1):
+            if self._pulsation_processing_cancelled():
+                self._band_dominance_status_var.set("Band-dominance analysis stopped.")
+                return
+            code = str(self.data.station_codes[station_index])
+            self._band_dominance_status_var.set(
+                f"Calculating {diagnostic} diagnostic at {code} "
+                f"({number}/{len(selected)})…"
+            )
+            self.root.update_idletasks()
+            try:
+                product = self._station_band_ratio_products(station_index, settings)
+                product.update(
+                    station=code,
+                    latitude=float(self.data.glat[station_index]),
+                    longitude=float(
+                        viewer.normalize_longitude(self.data.glon[station_index])
+                    ),
+                )
+                results.append(product)
+            except Exception as exc:
+                failures.append(f"{code}: {exc}")
+        if len(results) < 3:
+            message = (
+                f"Only {len(results)} station(s) produced valid {diagnostic} values; "
+                "at least three are required."
+            )
+            if failures:
+                message += "\n\nFailures:\n" + "\n".join(failures[:10])
+            raise ValueError(message)
+
+        if settings["direction"] == "A/B":
+            numerator = (settings["a_min"], settings["a_max"])
+            denominator = (settings["b_min"], settings["b_max"])
+        else:
+            numerator = (settings["b_min"], settings["b_max"])
+            denominator = (settings["a_min"], settings["a_max"])
+        numerator_text = f"{numerator[0]:g}–{numerator[1]:g}"
+        denominator_text = f"{denominator[0]:g}–{denominator[1]:g}"
+        indices = np.asarray([item["station_index"] for item in results], dtype=int)
+
+        if diagnostic == "maximum":
+            if settings["log10"]:
+                values = np.asarray([item["r_max"] for item in results], dtype=float)
+                colorbar = f"Maximum log10(P{numerator_text}/P{denominator_text})"
+                formatter = lambda value: f"{value:+.2f}"
+                symmetric, cmap = True, "RdBu_r"
+            else:
+                values = np.asarray([10.0 ** item["r_max"] for item in results])
+                colorbar = f"Maximum power ratio P{numerator_text}/P{denominator_text}"
+                formatter = lambda value: f"{value:.2g}"
+                symmetric, cmap = False, "viridis"
+            title = (
+                "Maximum ULF Band-Dominance Ratio During Analysis Interval\n"
+                f"{numerator_text} s / {denominator_text} s"
+            )
+            filename = "maximum_ULF_band_dominance_ratio.png"
+            footer = (
+                "Event-window maximum calculated independently at each station; "
+                "mapped values are not assumed to occur simultaneously."
+            )
+        elif diagnostic == "time":
+            onset = settings.get("substorm_onset")
+            if onset is not None:
+                values = np.asarray(
+                    [item["t_max_minus_onset"] for item in results], dtype=float
+                )
+                title = (
+                    "Time of Maximum Band-Dominance Relative to Substorm Onset\n"
+                    f"{numerator_text} s / {denominator_text} s — onset "
+                    f"{self._format_gui_time(onset)} UTC"
+                )
+                colorbar = "tmax − substorm onset (min)"
+                formatter = lambda value: f"{value:+.1f} min"
+                symmetric, cmap = True, "RdBu_r"
+            else:
+                origin = settings["analysis_start"]
+                origin64 = np.datetime64(origin.replace(tzinfo=None), "ns")
+                values = np.asarray(
+                    [
+                        (item["t_max"].astype(np.int64) - origin64.astype(np.int64))
+                        / 60.0e9
+                        for item in results
+                    ],
+                    dtype=float,
+                )
+                title = (
+                    "Time of Maximum ULF Band-Dominance During Analysis Interval\n"
+                    f"{numerator_text} s / {denominator_text} s"
+                )
+                colorbar = (
+                    "Minutes after analysis start "
+                    f"({self._format_gui_time(origin)} UTC)"
+                )
+                formatter = lambda value: f"{value:.1f} min"
+                symmetric, cmap = False, "viridis"
+            filename = "time_of_maximum_ULF_band_dominance.png"
+            footer = (
+                "Each station time is the valid, unmasked sample at its own Rmax; "
+                "negative onset-relative values are pre-onset."
+            )
+        elif diagnostic == "delta":
+            values = np.asarray(
+                [item["delta_r_max"] for item in results], dtype=float
+            )
+            title = (
+                "Maximum Change in Band Dominance Relative to Pre-Onset Background\n"
+                f"{numerator_text} s / {denominator_text} s"
+            )
+            colorbar = "ΔRmax = max[R(t) − Rpre] (log10 power ratio)"
+            formatter = lambda value: f"{value:+.2f}"
+            symmetric, cmap = True, "RdBu_r"
+            filename = "maximum_change_ULF_band_dominance.png"
+            footer = (
+                "Rpre is each station's median masked log-ratio in the selected "
+                "pre-onset/reference interval."
+            )
+        else:
+            raise ValueError(f"Unknown band-dominance diagnostic: {diagnostic}")
+
+        self._create_ulf_scalar_contour_map(
+            indices,
+            values,
+            window_title=title.split("\n", 1)[0],
+            filename=filename,
+            map_title=title,
+            colorbar_label=colorbar,
+            value_format=formatter,
+            cmap=cmap,
+            symmetric=symmetric,
+            footer=(
+                footer
+                + " Near-zero denominator and negligible absolute-power samples "
+                "are excluded; thin-plate interpolation uses convex-hull masking."
+            ),
+        )
+        self._last_band_dominance_results = results
+        self._last_band_dominance_settings = dict(settings)
+        self._band_dominance_status_var.set(
+            f"Created {diagnostic} map from {len(results)}/{len(selected)} station(s)."
+        )
+        self.pi2_status_var.set(self._band_dominance_status_var.get())
+        if failures:
+            viewer.messagebox.showwarning(
+                "ULF Band Dominance notes",
+                "Some stations were excluded:\n" + "\n".join(failures[:10]),
+            )
+
+    def _export_band_dominance_results(self) -> None:
+        if not self._last_band_dominance_results:
+            viewer.messagebox.showinfo(
+                "Export ULF Band Dominance",
+                "Create one of the new diagnostic maps first.",
+                parent=self.ulf_ratio_window,
+            )
+            return
+        filename = viewer.filedialog.asksaveasfilename(
+            title="Export ULF Band Dominance station diagnostics",
+            defaultextension=".csv",
+            filetypes=(("CSV", "*.csv"), ("All files", "*.*")),
+            initialfile="ULF_band_dominance_station_diagnostics.csv",
+        )
+        if not filename:
+            return
+        with Path(filename).expanduser().open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(
+                [
+                    "station", "latitude", "longitude", "R_max_log10",
+                    "t_max_UTC", "t_max_minus_onset_min", "R_pre_log10",
+                    "delta_R_max_log10",
+                ]
+            )
+            for item in self._last_band_dominance_results:
+                t_max = self._datetime64_to_datetime(item["t_max"])
+                writer.writerow(
+                    [
+                        item["station"], item["latitude"], item["longitude"],
+                        item["r_max"], self._format_gui_time(t_max),
+                        item["t_max_minus_onset"], item["r_pre"],
+                        item["delta_r_max"],
+                    ]
+                )
+        self._band_dominance_status_var.set(
+            f"Exported station diagnostics: {filename}"
+        )
+
+
+class _IndexSolarPanels(_BandDominanceDiagnostics):
+    """Solar-wind panels for SuperMAG-index figures."""
+
+    SUPERMAG_SOLAR_CONTROL_LABELS = {
+        "IMF Bx (GSE)": "IMF Bx",
+        "IMF By (GSM)": "IMF By",
+        "IMF Bz (GSM)": "IMF Bz",
+        "Solar-wind speed": "V_sw",
+        "Proton density": "n_sw",
+        "Dynamic pressure": "Pdyn",
+    }
+
+    def __init__(self, initial_file: Optional[str] = None) -> None:
+        # Keep every window's Tk variables alive independently so changing a
+        # newer index plot never changes an older one.
+        self._supermag_solar_plot_records: list[dict[str, Any]] = []
+        super().__init__(initial_file=initial_file)
+
+    @staticmethod
+    def _plot_canvas_container(window):
+        """Return the child frame which owns a plot window's Tk canvas."""
+        for child in window.winfo_children():
+            try:
+                if str(child.winfo_class()) not in {"TFrame", "Frame"}:
+                    continue
+                if any(
+                    str(grandchild.winfo_class()) == "Canvas"
+                    for grandchild in child.winfo_children()
+                ):
+                    return child
+            except Exception:
+                continue
+        return None
+
+    def _apply_figure_omni(self, figure, redraw: bool = True) -> list[Any]:
+        """Suppress automatic propagation panels in SuperMAG-index figures."""
+        config = getattr(figure, "_exploremag_omni_config", None) or {}
+        previous = self._manual_stack_solar_only
+        if config.get("supermag_indices"):
+            # v11 uses this flag to keep solar additions limited to parameters
+            # explicitly represented by checkboxes.  The same rule belongs in
+            # a SuperMAG-index plot: do not silently add propagation time.
+            self._manual_stack_solar_only = True
+        try:
+            return super()._apply_figure_omni(figure, redraw=redraw)
+        finally:
+            self._manual_stack_solar_only = previous
+
+    def _add_supermag_solar_controls(
+        self, window, figure, canvas, base_axes: list[Any]
+    ) -> None:
+        """Install live solar-wind selectors above one SuperMAG-index figure."""
+        tk, ttk = viewer.tk, viewer.ttk
+        variables = self._new_omni_control_variables()
+        position = tk.StringVar(value="bottom")
+        controls = ttk.LabelFrame(
+            window, text="Solar-wind subplots", padding=(6, 4)
+        )
+        container = self._plot_canvas_container(window)
+        pack_options = {"fill": tk.X, "padx": 5, "pady": (0, 5)}
+        if container is not None:
+            pack_options["before"] = container
+        controls.pack(**pack_options)
+
+        def changed(variable=None) -> None:
+            if self._validate_omni_selection(variables, variable, window):
+                self._apply_figure_omni(figure)
+
+        for parameter, variable in variables.items():
+            ttk.Checkbutton(
+                controls,
+                text=self.SUPERMAG_SOLAR_CONTROL_LABELS.get(
+                    parameter, parameter
+                ),
+                variable=variable,
+                command=lambda selected=variable: changed(selected),
+            ).pack(side=tk.LEFT, padx=(0, 10))
+
+        ttk.Separator(controls, orient=tk.VERTICAL).pack(
+            side=tk.LEFT, fill=tk.Y, padx=(4, 10)
+        )
+        ttk.Label(controls, text="Place at:").pack(side=tk.LEFT, padx=(0, 4))
+        for label, value in (("Top", "top"), ("Bottom", "bottom")):
+            ttk.Radiobutton(
+                controls,
+                text=label,
+                value=value,
+                variable=position,
+                command=changed,
+            ).pack(side=tk.LEFT, padx=(0, 8))
+
+        self._configure_figure_omni(
+            figure, canvas, base_axes, variables, position
+        )
+        figure._exploremag_omni_config["supermag_indices"] = True
+        self._supermag_solar_plot_records.append(
+            {
+                "window": window,
+                "figure": figure,
+                "canvas": canvas,
+                "variables": variables,
+                "position": position,
+            }
+        )
+
+    def _new_figure_window(
+        self, title, figure, default_filename, *args, **kwargs
+    ) -> None:
+        """Opt the SuperMAG line-index window into the OMNI subplot engine."""
+        requested_axes = kwargs.get("cursor_axes")
+        if requested_axes is None and len(args) >= 2:
+            requested_axes = args[1]
+        base_axes = list(requested_axes or self._time_series_axes(figure))
+        super()._new_figure_window(
+            title, figure, default_filename, *args, **kwargs
+        )
+        if str(title).strip().lower() != "supermag indices":
+            return
+        if not self._plot_windows:
+            return
+        window = self._plot_windows[-1]
+        canvas = self._figure_canvases.get(figure)
+        base_axes = [axis for axis in base_axes if axis in figure.axes]
+        if canvas is None or not base_axes:
+            return
+        self._add_supermag_solar_controls(
+            window, figure, canvas, base_axes
+        )
+
+
+class _CachedSolarData(_IndexSolarPanels):
+    """Complete-interval solar cache reuse and panel integration."""
+
+    def _apply_figure_omni(self, figure, redraw: bool = True) -> list[Any]:
+        """Lay out visible SuperMAG and solar panels as one compact stack."""
+        config = getattr(figure, "_exploremag_omni_config", None) or {}
+        if not config.get("supermag_indices"):
+            return super()._apply_figure_omni(figure, redraw=redraw)
+
+        # Solar axes are temporary: removing them means an unchecked solar
+        # group has neither an axis nor a reserved layout row.
+        for axis in list(config.get("solar_axes", [])):
+            try:
+                axis.remove()
+            except (KeyError, ValueError):
+                pass
+        config["solar_axes"] = []
+
+        base_axes = [
+            axis
+            for axis in config.get("base_axes", [])
+            if axis in figure.axes
+        ]
+        visible_base_axes = [axis for axis in base_axes if axis.get_visible()]
+        if not visible_base_axes:
+            return []
+
+        selected = self._variables_selected(config["variables"])
+        previous = self._manual_stack_solar_only
+        self._manual_stack_solar_only = True
+        try:
+            groups = (
+                self._selected_omni_groups(selected)
+                if selected and self.omni_data
+                else []
+            )
+        finally:
+            self._manual_stack_solar_only = previous
+
+        original_positions = config.get("original_positions", {})
+        reference_boxes = [
+            original_positions[axis]
+            for axis in base_axes
+            if axis in original_positions
+        ]
+        if not reference_boxes:
+            reference_boxes = [axis.get_position().frozen() for axis in base_axes]
+        left = min(box.x0 for box in reference_boxes)
+        right = max(box.x1 for box in reference_boxes)
+        bottom = min(box.y0 for box in reference_boxes)
+        top = max(box.y1 for box in reference_boxes)
+
+        position = config["position_var"].get()
+        items: list[tuple[str, Any]] = [
+            ("base", axis) for axis in visible_base_axes
+        ]
+        solar_items = [("solar", group) for group in groups]
+        if position == "top":
+            items = solar_items + items
+        else:
+            items.extend(solar_items)
+
+        panel_count = len(items)
+        span = top - bottom
+        gap = min(0.016, span * 0.12 / max(1, panel_count - 1))
+        panel_height = (
+            span - gap * max(0, panel_count - 1)
+        ) / panel_count
+        solar_axes: list[Any] = []
+        solar_primary_axes: list[Any] = []
+
+        # Clear all inherited bottom labels before assigning the one true
+        # bottom axis for the new visible stack.
+        for axis in base_axes:
+            axis.tick_params(axis="x", labelbottom=False)
+            axis.set_xlabel("")
+
+        for row, (kind, value) in enumerate(items):
+            y = top - (row + 1) * panel_height - row * gap
+            box = [left, y, right - left, panel_height]
+            if kind == "base":
+                value.set_position(box)
+                continue
+            group, names = value
+            axis = figure.add_axes(box, sharex=visible_base_axes[0])
+            solar_primary_axes.append(axis)
+            drawn_axes = self._draw_omni_group(axis, group, names)
+            for drawn_axis in drawn_axes:
+                drawn_axis.set_position(box)
+                drawn_axis.tick_params(axis="x", labelbottom=False)
+            solar_axes.extend(drawn_axes)
+
+        bottom_kind, bottom_value = items[-1]
+        if bottom_kind == "base":
+            bottom_axis = bottom_value
+        else:
+            bottom_axis = solar_primary_axes[-1]
+        bottom_axis.tick_params(axis="x", labelbottom=True)
+        bottom_axis.set_xlabel("UTC (HH:MM)")
+        self._configure_time_axis(bottom_axis)
+
+        config["solar_axes"] = solar_axes
+        if redraw:
+            # Call the pre-solar cursor implementation directly.  The v7
+            # wrapper invokes _apply_figure_omni and would recurse here.
+            _GroundAnalysis._attach_time_value_cursor(
+                self,
+                config["canvas"], visible_base_axes + solar_axes
+            )
+            config["canvas"].draw_idle()
+        return solar_axes
+
+    def _add_supermag_solar_controls(
+        self, window, figure, canvas, base_axes: list[Any]
+    ) -> None:
+        """Make index-checkbox changes invoke the shared compact layout."""
+        super()._add_supermag_solar_controls(
+            window, figure, canvas, base_axes
+        )
+        # These are panels 2-4 when the two sector-summary panels are hidden,
+        # as in the compact SuperMAG + solar-wind view.  Their former titles
+        # occupied the inter-panel gap and overlapped the preceding axes.
+        for axis, ylabel in zip(
+            base_axes[3:6], ("SMU_R (nT)", "SML_R (nT)", "SMR (nT)")
+        ):
+            axis.set_title("")
+            axis.set_ylabel(ylabel)
+        canvas.draw_idle()
+
+        subplot_frame = None
+        for child in window.winfo_children():
+            try:
+                label = str(child.cget("text"))
+            except (AttributeError, viewer.tk.TclError):
+                # Frames such as the plot canvas container have no -text
+                # option; they are normal siblings of the labelled frame.
+                continue
+            if label == "Subplots shown":
+                subplot_frame = child
+                break
+        if subplot_frame is None:
+            return
+        for child in subplot_frame.winfo_children():
+            if str(child.winfo_class()) != "TCheckbutton":
+                continue
+            # Tk variable traces run before a checkbutton command, so the
+            # inherited visibility update completes before this layout pass.
+            child.configure(
+                command=lambda current_figure=figure: self._apply_figure_omni(
+                    current_figure
+                )
+            )
+
+    @staticmethod
+    def _covering_files(
+        records: list[tuple[Path, np.datetime64, np.datetime64]],
+        start: datetime,
+        end: datetime,
+        cadence_seconds: int,
+    ) -> list[Path]:
+        """Return local files whose combined time bounds cover the request."""
+        if not records:
+            return []
+        start64 = np.datetime64(start, "ns")
+        end64 = np.datetime64(end, "ns")
+        tolerance = np.timedelta64(max(1, int(cadence_seconds * 1.5)), "s")
+        candidates = sorted(records, key=lambda item: (item[1], item[2]))
+        selected: list[Path] = []
+        cursor = start64
+
+        # Greedily choose the file extending furthest from the current edge.
+        # One cadence of edge tolerance permits a request between data samples.
+        while cursor < end64 - tolerance:
+            available = [
+                item
+                for item in candidates
+                if item[1] <= cursor + tolerance
+                and item[2] >= cursor - tolerance
+                and item[2] > cursor
+            ]
+            if not available:
+                return []
+            chosen = max(available, key=lambda item: item[2])
+            if chosen[0] not in selected:
+                selected.append(chosen[0])
+            new_cursor = max(cursor, chosen[2])
+            if new_cursor <= cursor:
+                return []
+            cursor = new_cursor
+            candidates = [item for item in candidates if item[0] != chosen[0]]
+
+        # Short requests can complete without entering the loop.  They still
+        # need at least one file containing the interval.
+        if not selected:
+            available = [
+                item
+                for item in candidates
+                if item[1] <= start64 + tolerance
+                and item[2] >= end64 - tolerance
+            ]
+            if not available:
+                return []
+            selected.append(max(available, key=lambda item: item[2])[0])
+        return selected
+
+    @classmethod
+    def _cdf_time_bounds(
+        cls, filename: Path
+    ) -> Optional[tuple[np.datetime64, np.datetime64]]:
+        """Read only a CDF's epoch variable to determine local coverage."""
+        try:
+            import cdflib
+
+            cdf = cdflib.CDF(str(filename))
+            try:
+                variables = cls._cdf_variables(cdf)
+                lookup = {name.lower(): name for name in variables}
+                epoch_name = next(
+                    (
+                        lookup[name]
+                        for name in ("epoch", "epoch1", "time")
+                        if name in lookup
+                    ),
+                    None,
+                )
+                if epoch_name is None:
+                    return None
+                times = np.asarray(
+                    cdflib.cdfepoch.to_datetime(cdf.varget(epoch_name)),
+                    dtype="datetime64[ns]",
+                ).reshape(-1)
+            finally:
+                close = getattr(cdf, "close", None)
+                if callable(close):
+                    close()
+            if times.size == 0:
+                return None
+            return times.min(), times.max()
+        except Exception:
+            # A corrupt/incomplete file is not a usable cache entry.  The
+            # normal download path can replace it if CDAWeb still has it.
+            return None
+
+    @classmethod
+    def _spacecraft_time_bounds(
+        cls, filename: Path, expected_source: str
+    ) -> Optional[tuple[np.datetime64, np.datetime64]]:
+        """Return bounds only for compatible raw-timestamp ACE/WIND products."""
+        try:
+            with np.load(filename, allow_pickle=False) as product:
+                source = cls._canonical_source(
+                    str(np.asarray(product["source"]).item())
+                )
+                mode = (
+                    str(np.asarray(product["timestamp_mode"]).item())
+                    if "timestamp_mode" in product.files
+                    else ""
+                )
+                times = np.asarray(product["times"], dtype=np.int64).astype(
+                    "datetime64[ns]"
+                )
+            if (
+                source != expected_source
+                or mode != "raw_observation_time"
+                or times.size == 0
+            ):
+                return None
+            return times.min(), times.max()
+        except Exception:
+            return None
+
+    def _cached_source_data(
+        self,
+        source: str,
+        start: datetime,
+        end: datetime,
+        folder: Path,
+        resolution: str,
+    ) -> Optional[tuple[list[Path], dict[str, Any]]]:
+        """Find and read a complete cached interval for one selected source."""
+        cadence = self.RESOLUTION_SECONDS[resolution]
+        records: list[tuple[Path, np.datetime64, np.datetime64]] = []
+
+        if source == "OMNI":
+            _dataset, local_subfolder = self.OMNI_RESOLUTIONS[resolution]
+            search_root = folder / local_subfolder
+            if not search_root.is_dir() and folder.name == local_subfolder:
+                search_root = folder
+            if not search_root.is_dir():
+                return None
+            for path in search_root.rglob("*.cdf"):
+                bounds = self._cdf_time_bounds(path)
+                if bounds is not None:
+                    records.append((path.resolve(), bounds[0], bounds[1]))
+            files = self._covering_files(records, start, end, cadence)
+            if not files:
+                return None
+            try:
+                data = self._read_omni_files(files, start, end)
+            except Exception:
+                return None
+            data["source"] = "OMNI"
+            return files, data
+
+        spec = self.SOURCE_DATASETS[source]
+        search_root = folder / spec["token"] / resolution.replace(" ", "_")
+        if not search_root.is_dir():
+            return None
+        for path in search_root.rglob("*.npz"):
+            bounds = self._spacecraft_time_bounds(path, source)
+            if bounds is not None:
+                records.append((path.resolve(), bounds[0], bounds[1]))
+        files = self._covering_files(records, start, end, cadence)
+        if not files:
+            return None
+        try:
+            data = self._read_propagated_files(files, start, end)
+        except Exception:
+            return None
+        return files, data
+
+    def open_solar_wind_window(self) -> None:
+        """Label the cache-aware action clearly in the solar-wind window."""
+        existed = self.solar_wind_window is not None
+        super().open_solar_wind_window()
+        if existed or self.solar_wind_window is None:
+            return
+        actions = self._find_action_frame(self.solar_wind_window)
+        if actions is None:
+            return
+        for child in actions.winfo_children():
+            try:
+                if str(child.cget("text")).strip() == "Download data":
+                    child.configure(text="Load / Download data")
+            except Exception:
+                continue
+
+    def download_omni(self) -> None:
+        """Load complete local products and download only missing sources."""
+        sources = self._selected_solar_sources()
+        if not sources:
+            viewer.messagebox.showerror(
+                "Load solar-wind data", "Select at least one data source."
+            )
+            return
+        try:
+            start, end = self._solar_interval()
+            folder = Path(self._omni_folder_var.get()).expanduser().resolve()
+            folder.mkdir(parents=True, exist_ok=True)
+            resolution = self._omni_resolution_var.get().strip()
+            if resolution not in self.OMNI_RESOLUTIONS:
+                raise ValueError(f"Unknown resolution: {resolution}")
+        except Exception as exc:
+            viewer.messagebox.showerror("Load solar-wind data", str(exc))
+            return
+
+        self._omni_status_var.set(
+            "Checking the local folder for the requested interval…"
+        )
+
+        def worker() -> None:
+            files_by_source: dict[str, list[Path]] = {}
+            data_by_source: dict[str, dict[str, Any]] = {}
+            cached: list[str] = []
+            downloaded: list[str] = []
+            try:
+                for source in sources:
+                    self.root.after(
+                        0,
+                        lambda current=source: self._omni_status_var.set(
+                            f"Checking local {current} coverage…"
+                        ),
+                    )
+                    local = self._cached_source_data(
+                        source, start, end, folder, resolution
+                    )
+                    if local is not None:
+                        files, data = local
+                        cached.append(source)
+                    else:
+                        self.root.after(
+                            0,
+                            lambda current=source: self._omni_status_var.set(
+                                f"No complete local {current} interval; "
+                                "downloading it…"
+                            ),
+                        )
+                        if source == "OMNI":
+                            files, data = self._download_omni_sync(
+                                start, end, folder, resolution
+                            )
+                        else:
+                            files, data = self._download_spacecraft_sync(
+                                source, start, end, folder, resolution
+                            )
+                        downloaded.append(source)
+                    files_by_source[source] = files
+                    data_by_source[source] = data
+
+                if cached and downloaded:
+                    verb = "Loaded local data; downloaded missing sources"
+                elif cached:
+                    verb = "Loaded from local cache (no download)"
+                else:
+                    verb = "Downloaded"
+                self.root.after(
+                    0,
+                    lambda: self._finish_solar_load(
+                        files_by_source, data_by_source, verb
+                    ),
+                )
+            except Exception as exc:
+                self.root.after(
+                    0, lambda message=str(exc): self._solar_load_failed(message)
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+
+class ExploreMagAnalyzer(_CachedSolarData):
+    """Active application with explicit solar panels, plot controls, and polar maps."""
+
+    OMNI_PARAMETERS = {
+        "IMF Bx (GSE)": (("BX_GSE", "BX_GSE1800"), "nT"),
+        "IMF By (GSE)": (("BY_GSE", "BY_GSE1800"), "nT"),
+        "IMF Bz (GSE)": (("BZ_GSE", "BZ_GSE1800"), "nT"),
+        "Solar-wind speed": (
+            ("flow_speed", "V1800", "V", "Speed", "V_SW"),
+            "km/s",
+        ),
+        "Proton density": (
+            ("proton_density", "N1800", "N", "Density", "N_p"),
+            "cm⁻³",
+        ),
+        "Dynamic pressure": (
+            ("Pressure", "Pressure1800", "flow_pressure", "P"),
+            "nPa",
+        ),
+    }
+    OMNI_CONTROL_LABELS = {
+        "IMF Bx (GSE)": "IMF Bx",
+        "IMF By (GSE)": "IMF By",
+        "IMF Bz (GSE)": "IMF Bz",
+        "Dynamic pressure": "Pdyn",
+        "Solar-wind speed": "V_sw",
+        "Proton density": "n_sw",
+        "Timeshift": "Timeshift",
+    }
+    SUPERMAG_SOLAR_CONTROL_LABELS = {
+        **_CachedSolarData.SUPERMAG_SOLAR_CONTROL_LABELS,
+        "IMF By (GSE)": "IMF By",
+        "IMF Bz (GSE)": "IMF Bz",
+        "Solar-wind speed": "V_sw",
+        "Proton density": "n_sw",
+        "Timeshift": "Timeshift",
+    }
+    SOLAR_PARAMETER_LABELS = {
+        "IMF Bx (GSE)": "IMF Bx",
+        "IMF By (GSE)": "IMF By",
+        "IMF Bz (GSE)": "IMF Bz",
+        "Solar-wind speed": "V_sw",
+        "Proton density": "n_sw",
+        "Dynamic pressure": "Pdyn",
+        "Timeshift": "Timeshift",
+    }
+    SOLAR_YLABELS = {
+        "IMF Bx (GSE)": "IMF Bx (nT)",
+        "IMF By (GSE)": "IMF By (nT)",
+        "IMF Bz (GSE)": "IMF Bz (nT)",
+        "Solar-wind speed": r"$V_{sw}$ (km/s)",
+        "Proton density": r"$n_{sw}$ (cm$^{-3}$)",
+        "Dynamic pressure": r"$P_{dyn}$ (nPa)",
+    }
+    SOLAR_COLORS = {
+        "IMF Bx (GSE)": "#1f77b4",
+        "IMF By (GSE)": "#ff7f0e",
+        "IMF Bz (GSE)": "#2ca02c",
+        "Solar-wind speed": "#d62728",
+        "Proton density": "#9467bd",
+        "Dynamic pressure": "#6a3d9a",
+    }
+    SOLAR_CACHE_SCHEMA_VERSION = 15
+    SOLAR_DATA_PRODUCTS = {
+        "OMNI": {
+            "1 minute": (
+                {
+                    "dataset": "OMNI_HRO2_1MIN",
+                    "product_type": "definitive",
+                    "cache_subfolder": "hro2_1min",
+                    "time_variable": "Epoch",
+                    "cadence_seconds": 60,
+                },
+                {
+                    "dataset": "OMNI_HRO_1MIN",
+                    "product_type": "definitive",
+                    "product_role": "fallback",
+                    "cache_subfolder": "hro_1min",
+                    "time_variable": "Epoch",
+                    "cadence_seconds": 60,
+                },
+            ),
+            "5 minutes": (
+                {
+                    "dataset": "OMNI_HRO2_5MIN",
+                    "product_type": "definitive",
+                    "cache_subfolder": "hro2_5min",
+                    "time_variable": "Epoch",
+                    "cadence_seconds": 300,
+                },
+                {
+                    "dataset": "OMNI_HRO_5MIN",
+                    "product_type": "definitive",
+                    "product_role": "fallback",
+                    "cache_subfolder": "hro_5min",
+                    "time_variable": "Epoch",
+                    "cadence_seconds": 300,
+                },
+            ),
+            "1 hour": (
+                {
+                    "dataset": "OMNI2_H0_MRG1HR",
+                    "product_type": "definitive",
+                    "cache_subfolder": "hourly",
+                    "time_variable": "Epoch",
+                    "cadence_seconds": 3600,
+                },
+            ),
+        },
+        "ACE (propagated)": {
+            "token": "ace",
+            "mfi": (
+                {
+                    "dataset": "AC_H0_MFI",
+                    "product_type": "definitive",
+                    "time_variable": "Time",
+                    "gse_vector": "BGSEc",
+                    "cadence_seconds": 16,
+                    "fill_handling": "HAPI fill metadata",
+                    "units": "nT",
+                },
+                {
+                    "dataset": "AC_K1_MFI",
+                    "product_type": "key_parameters",
+                    "time_variable": "Time",
+                    "gse_vector": "BGSEc",
+                    "cadence_seconds": 16,
+                    "fill_handling": "HAPI fill metadata",
+                    "units": "nT",
+                },
+            ),
+            "plasma": (
+                {
+                    "dataset": "AC_H0_SWE",
+                    "product_type": "definitive",
+                    "time_variable": "Time",
+                    "speed": "Vp",
+                    "density": "Np",
+                    "pressure": None,
+                    "cadence_seconds": 64,
+                    "fill_handling": "HAPI fill metadata",
+                    "units": {"speed": "km/s", "density": "#/cc"},
+                },
+                {
+                    "dataset": "AC_K0_SWE",
+                    "product_type": "key_parameters",
+                    "time_variable": "Time",
+                    "speed": "Vp",
+                    "density": "Np",
+                    "pressure": None,
+                    "cadence_seconds": 300,
+                    "fill_handling": "HAPI fill metadata",
+                    "units": {"speed": "km/s", "density": "#/cc"},
+                },
+            ),
+        },
+        "WIND (propagated)": {
+            "token": "wind",
+            "mfi": (
+                {
+                    "dataset": "WI_H0_MFI@0",
+                    "product_type": "definitive",
+                    "time_variable": "Time",
+                    "gse_vector": "BGSE",
+                    "cadence_seconds": 60,
+                    "fill_handling": "HAPI fill metadata",
+                    "units": "nT",
+                },
+                {
+                    "dataset": "WI_K0_MFI",
+                    "product_type": "key_parameters",
+                    "time_variable": "Time",
+                    "gse_vector": "BGSEc",
+                    "cadence_seconds": 92,
+                    "fill_handling": "HAPI fill metadata",
+                    "units": "nT",
+                },
+            ),
+            "plasma": (
+                {
+                    "dataset": "WI_H1_SWE",
+                    "product_type": "definitive",
+                    "time_variable": "Time",
+                    "speed": "Proton_V_nonlin",
+                    "density": "Proton_Np_nonlin",
+                    "pressure": None,
+                    "cadence_seconds": 92,
+                    "fill_handling": "HAPI fill metadata",
+                    "units": {"speed": "km/s", "density": "n/cc"},
+                },
+                {
+                    "dataset": "WI_K0_SWE",
+                    "product_type": "key_parameters",
+                    "time_variable": "Time",
+                    "speed": "V_GSE",
+                    "density": "Np",
+                    "pressure": "Pressure",
+                    "cadence_seconds": 99,
+                    "fill_handling": "HAPI fill metadata",
+                    "units": {"speed": "km/s", "density": "#/cc"},
+                },
+            ),
+        },
+    }
+    MLT_VALUES = (0, 6, 12, 18)
+    MLT_LINE_COLORS = {0: "black", 6: "orange", 12: "red", 18: "blue"}
+    MLT_ORIENTATIONS = (
+        "12 MLT at top (00 MLT at bottom)",
+        "00 MLT at top (12 MLT at bottom)",
+    )
+
+    @staticmethod
+    def _align_utc_date_axes(figure) -> None:
+        """Anchor automatic date ticks and labels to UTC in place."""
+        if figure is None:
+            return
+        for axis in figure.axes:
+            if not axis.get_visible():
+                continue
+            for locator in (
+                axis.xaxis.get_major_locator(),
+                axis.xaxis.get_minor_locator(),
+            ):
+                if isinstance(locator, mdates.AutoDateLocator):
+                    locator.interval_multiples = True
+                    locator.tz = timezone.utc
+            formatter = axis.xaxis.get_major_formatter()
+            if isinstance(formatter, (
+                mdates.ConciseDateFormatter, mdates.AutoDateFormatter,
+            )):
+                formatter._tz = timezone.utc
+            elif isinstance(formatter, mdates.DateFormatter):
+                formatter.tz = timezone.utc
+
+    @staticmethod
+    def _align_time_series_ticks(figure) -> None:
+        """Keep existing numeric alignment and align date ticks in UTC."""
+        if figure is None:
+            return
+        ExploreMagAnalyzer._align_utc_date_axes(figure)
+        for axis in figure.axes:
+            if not axis.get_visible() or not axis.lines or axis.images:
+                continue
+            locator = axis.xaxis.get_major_locator()
+            if not isinstance(locator, (
+                mdates.AutoDateLocator, mdates.MinuteLocator,
+                mdates.HourLocator, _UTCMinuteLocator,
+            )):
+                continue
+            if axis.get_yscale() != "linear":
+                continue
+            if getattr(axis, "_exploremag_fixed_y_limits", False):
+                continue
+            y_locator = axis.yaxis.get_major_locator()
+            if not isinstance(y_locator, AutoLocator):
+                continue
+            bottom, top = axis.get_ylim()
+            if not np.isfinite(bottom + top) or top <= bottom:
+                continue
+            numeric_locator = MaxNLocator(nbins="auto", steps=[1, 2, 2.5, 5, 10])
+            axis.yaxis.set_major_locator(numeric_locator)
+            y_ticks = np.asarray(numeric_locator.tick_values(bottom, top), dtype=float)
+            prior = y_ticks[y_ticks <= bottom + 1e-10]
+            if prior.size and prior[-1] < bottom:
+                axis.set_ylim(float(prior[-1]), top)
+        if figure.canvas is not None:
+            figure.canvas.draw_idle()
+
+    def __init__(self, initial_file: Optional[str] = None) -> None:
+        self._explicit_solar_parameters = False
+        self._map_capture_depth = 0
+        self._captured_map_axes: list[Any] = []
+        self._map_reference_time_override: Optional[datetime] = None
+        self._map_polar_override: Optional[bool] = None
+        self._combined_download_context: Optional[dict[str, Any]] = None
+        self._station_codes_visible = True
+        self._manual_solar_limits: dict[str, dict[str, Any]] = {}
+        self._solar_tick_variables: Optional[tuple[Any, Any]] = None
+        super().__init__(initial_file=initial_file)
+
+    def _make_variables(self) -> None:
+        """Create v15 controls early enough for interface construction."""
+        super()._make_variables()
+        tk = viewer.tk
+        # Keep the original aggregate variable for compatibility with older
+        # code, but expose independent major-meridian selections in v15.
+        self.map_display_mlt_var = tk.BooleanVar(value=False)
+        self.map_mlt_meridian_vars = {
+            mlt: tk.BooleanVar(value=False) for mlt in self.MLT_VALUES
+        }
+        self.map_polar_var = tk.BooleanVar(value=False)
+        self.station_map_polar_var = tk.BooleanVar(value=False)
+        self.station_map_time_var = tk.StringVar(value="")
+        self.station_map_button_var = tk.StringVar(value="Polar map")
+        self.map_mlt_min_var = tk.StringVar(value="")
+        self.map_mlt_max_var = tk.StringVar(value="")
+        self.map_mlt_orientation_var = tk.StringVar(
+            value=self.MLT_ORIENTATIONS[0]
+        )
+        self.map_view_button_var = tk.StringVar(value="Map view: PlateCarree")
+        self.manual_major_tick_var = tk.StringVar(value="30")
+        self.manual_minor_tick_var = tk.StringVar(value="10")
+
+    def _build_interface(self) -> None:
+        """Use the source menu assembled by the ground-analysis controls."""
+        super()._build_interface()
+
+    def _build_right_panel(self, parent) -> None:
+        """Build compact MLT/polar choices shared by every map renderer."""
+        super()._build_right_panel(parent)
+        self._add_station_map_controls(parent)
+        frame = self._find_label_frame(parent, "Pulsation analysis")
+        if frame is None:
+            return
+        options = viewer.ttk.LabelFrame(
+            frame, text="Map display options", padding=(6, 3)
+        )
+        options.grid(
+            row=4, column=0, columnspan=4, sticky="ew", pady=(6, 0)
+        )
+        viewer.ttk.Label(options, text="MLTmin").grid(
+            row=0, column=0, sticky="w"
+        )
+        minimum = viewer.ttk.Entry(
+            options, textvariable=self.map_mlt_min_var, width=5
+        )
+        minimum.grid(row=0, column=1, sticky="w", padx=(3, 8))
+        viewer.ttk.Label(options, text="MLTmax").grid(
+            row=0, column=2, sticky="w"
+        )
+        maximum = viewer.ttk.Entry(
+            options, textvariable=self.map_mlt_max_var, width=5
+        )
+        maximum.grid(row=0, column=3, sticky="w", padx=(3, 10))
+        viewer.ttk.Label(options, text="Display MLT").grid(
+            row=0, column=4, sticky="w", padx=(0, 4)
+        )
+        for column, mlt in enumerate(self.MLT_VALUES, start=5):
+            viewer.ttk.Checkbutton(
+                options,
+                text=f"{mlt:02d} MLT",
+                variable=self.map_mlt_meridian_vars[mlt],
+                command=self._map_display_options_changed,
+            ).grid(row=0, column=column, sticky="w", padx=(0, 7))
+        polar = viewer.ttk.Checkbutton(
+            options,
+            text="Polar map",
+            variable=self.map_polar_var,
+            command=self._global_map_view_changed,
+        )
+        polar.grid(row=0, column=9, sticky="w", padx=(4, 8))
+        if not viewer.HAS_CARTOPY:
+            polar.configure(state=viewer.tk.DISABLED)
+        viewer.ttk.Label(
+            options, text="Orientation"
+        ).grid(row=0, column=10, sticky="w")
+        orientation = viewer.ttk.Combobox(
+            options,
+            textvariable=self.map_mlt_orientation_var,
+            values=self.MLT_ORIENTATIONS,
+            state="readonly",
+            width=34,
+        )
+        orientation.grid(row=0, column=11, sticky="w", padx=(3, 0))
+        orientation.bind(
+            "<<ComboboxSelected>>", self._map_display_options_changed
+        )
+        minimum.bind("<Return>", self._map_display_options_changed)
+        maximum.bind("<Return>", self._map_display_options_changed)
+        minimum.bind("<FocusOut>", self._map_display_options_changed)
+        maximum.bind("<FocusOut>", self._map_display_options_changed)
+
+    def _build_left_panel_v18(self, parent) -> None:
+        """Add the shared normal/polar switch beside Plot maps."""
+        super()._build_left_panel(parent)
+        controls = self._find_label_frame(parent, "Plot mode")
+        if controls is None:
+            return
+        for widget in controls.winfo_children():
+            try:
+                if str(widget.cget("text")).strip() != "Plot maps":
+                    continue
+                row = int(widget.grid_info().get("row", 5))
+                widget.grid_configure(columnspan=2)
+                viewer.ttk.Checkbutton(
+                    controls,
+                    textvariable=self.map_view_button_var,
+                    variable=self.map_polar_var,
+                    command=self._global_map_view_changed,
+                ).grid(row=row, column=2, columnspan=2, sticky="w", padx=(8, 0))
+                break
+            except Exception:
+                continue
+
+    def _add_station_map_controls(self, parent) -> None:
+        """Add controls that belong only to the persistent station map."""
+        group = self._find_label_frame(parent, "Station map")
+        if group is None:
+            return
+        frames = [
+            child
+            for child in group.winfo_children()
+            if "Frame" in str(child.winfo_class())
+        ]
+        if not frames:
+            return
+        controls = frames[0]
+        children = list(controls.winfo_children())
+        fit_button = next(
+            (
+                child
+                for child in children
+                if str(child.cget("text")).strip() == "Fit map to stations"
+            ),
+            None,
+        )
+        save_button = next(
+            (
+                child
+                for child in children
+                if str(child.cget("text")).strip().startswith("Save map PNG")
+            ),
+            None,
+        )
+        pack_options = {"side": viewer.tk.LEFT, "padx": (6, 0)}
+        if fit_button is not None:
+            pack_options["after"] = fit_button
+        polar = viewer.ttk.Button(
+            controls,
+            textvariable=self.station_map_button_var,
+            command=self._toggle_station_map_projection,
+        )
+        polar.pack(**pack_options)
+        if not viewer.HAS_CARTOPY:
+            polar.configure(state=viewer.tk.DISABLED)
+
+        label_options = {"side": viewer.tk.LEFT, "padx": (10, 3)}
+        if save_button is not None:
+            label_options["before"] = save_button
+        viewer.ttk.Label(controls, text="Station map time").pack(**label_options)
+        entry_options = {"side": viewer.tk.LEFT}
+        if save_button is not None:
+            entry_options["before"] = save_button
+        entry = viewer.ttk.Entry(
+            controls, textvariable=self.station_map_time_var, width=19
+        )
+        entry.pack(**entry_options)
+        entry.bind("<Return>", self._station_map_time_changed)
+        entry.bind("<FocusOut>", self._station_map_time_changed)
+        toggle = viewer.ttk.Button(
+            controls, text="Hide/show station codes",
+            command=self._toggle_station_codes,
+        )
+        if save_button is not None:
+            toggle.pack(side=viewer.tk.LEFT, padx=(8, 3), before=save_button)
+        else:
+            toggle.pack(side=viewer.tk.LEFT, padx=(8, 3))
+
+    def _toggle_station_codes(self) -> None:
+        self._station_codes_visible = not self._station_codes_visible
+        self._apply_station_code_visibility()
+
+    def _apply_station_code_visibility(self) -> None:
+        axis = getattr(self, "map_axes", None)
+        data = getattr(self, "data", None)
+        if axis is None or data is None:
+            return
+        codes = {str(code) for code in data.station_codes}
+        for label in axis.texts:
+            if label.get_text() in codes:
+                label.set_visible(self._station_codes_visible)
+        canvas = getattr(self, "map_canvas", None)
+        if canvas is not None:
+            canvas.draw_idle()
+
+    def _toggle_station_map_projection(self) -> None:
+        """Switch only the main station map between regional and polar views."""
+        if not viewer.HAS_CARTOPY:
+            return
+        polar = not bool(self.station_map_polar_var.get())
+        self.station_map_polar_var.set(polar)
+        self.station_map_button_var.set("Regional map" if polar else "Polar map")
+        if getattr(self, "data", None) is not None:
+            self.draw_station_map()
+
+    def _station_map_reference_time(self, *, show_errors: bool = False) -> datetime:
+        text = self.station_map_time_var.get().strip()
+        if text:
+            try:
+                return self._parse_gui_datetime(text, "Station map time")
+            except Exception as exc:
+                if show_errors:
+                    viewer.messagebox.showerror("Station map time", str(exc))
+                raise
+        reference = self._reference_time_from_data()
+        self.station_map_time_var.set(self._format_gui_time(reference))
+        return reference
+
+    def _station_map_time_changed(self, _event=None) -> None:
+        try:
+            self._station_map_reference_time(show_errors=True)
+        except Exception:
+            return
+        if getattr(self, "data", None) is not None:
+            self.draw_station_map()
+
+    # ------------------------------------------------------------------
+    # Combined SuperMAG + GMAG one-minute download
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _combined_output_path(output_path: Path) -> Path:
+        suffix = output_path.suffix or ".nc"
+        return output_path.with_name(f"{output_path.stem}_combined{suffix}")
+
+    @staticmethod
+    def _combined_log(context: dict[str, Any], stage: str) -> None:
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        print(f"[Combined {context.get('run_id', '?')} {stamp}] {stage}", flush=True)
+
+    def start_download(self) -> None:
+        """Dispatch standalone modes unchanged; orchestrate Combined 1-min."""
+        if self.download_source_var.get().strip() != "combined-1min":
+            self._combined_download_context = None
+            super().start_download()
+            return
+        if self._download_thread is not None and self._download_thread.is_alive():
+            viewer.messagebox.showinfo("Download", "A download is already running.")
+            return
+        try:
+            start, end = self._download_query_interval()
+            lat_min = float(self.lat_min_var.get())
+            lat_max = float(self.lat_max_var.get())
+            lon_west = float(self.lon_west_var.get())
+            lon_east = float(self.lon_east_var.get())
+            if lat_min > lat_max:
+                raise ValueError("Latitude minimum exceeds latitude maximum.")
+            logon = self.logon_var.get().strip()
+            metadata_path = self.metadata_file_var.get().strip()
+            if not logon:
+                raise ValueError("Enter the SuperMAG logon name used for API access.")
+            if not metadata_path or not Path(metadata_path).is_file():
+                raise ValueError("Select a valid SuperMAG station metadata text file.")
+            output_text = self.output_file_var.get().strip()
+            if not output_text:
+                raise ValueError("Select an output NetCDF filename.")
+            output_path = Path(output_text).expanduser().resolve()
+            combined_path = self._combined_output_path(output_path)
+            baseline = self._ask_gmag_baseline()
+            if baseline is None:
+                return
+        except Exception as exc:
+            viewer.messagebox.showerror("Combined download settings", str(exc))
+            return
+        if combined_path.exists() and not viewer.messagebox.askyesno(
+            "Replace combined NetCDF file",
+            f"The combined output file already exists:\n\n{combined_path}\n\nReplace it?",
+        ):
+            return
+        self._combined_download_context = {
+            "run_id": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S"),
+            "phase": "inventory",
+            "start": start,
+            "end": end,
+            "lat_min": lat_min,
+            "lat_max": lat_max,
+            "lon_west": lon_west,
+            "lon_east": lon_east,
+            "logon": logon,
+            "metadata_path": metadata_path,
+            "output_path": output_path,
+            "combined_path": combined_path,
+            "baseline": baseline,
+            "supermag": None,
+            "supermag_error": "",
+            "temporary_paths": [],
+        }
+        self.high_resolution_var.set(False)
+        output_directory = combined_path.parent
+        output_directory.mkdir(parents=True, exist_ok=True)
+        handle = tempfile.NamedTemporaryFile(
+            prefix=".exploremag_supermag_1min_",
+            suffix=".nc",
+            dir=output_directory,
+            delete=False,
+        )
+        handle.close()
+        temporary_supermag = Path(handle.name)
+        temporary_supermag.unlink(missing_ok=True)
+        self._combined_download_context["temporary_supermag"] = temporary_supermag
+        self._combined_download_context["temporary_paths"].append(temporary_supermag)
+        self._download_stop_event.clear()
+        self.download_button.configure(state=viewer.tk.DISABLED)
+        self.stop_download_button.configure(state=viewer.tk.NORMAL)
+        self.progress_var.set(0.0)
+        self.status_var.set("Building combined SuperMAG + gmag station inventory…")
+        self._download_thread = threading.Thread(
+            target=self._combined_inventory_and_supermag_worker,
+            args=(self._combined_download_context,),
+            daemon=True,
+        )
+        self._combined_log(self._combined_download_context, "Inventory worker starting")
+        self._download_thread.start()
+
+    @staticmethod
+    def _combined_gmag_catalogue() -> list[Any]:
+        """Load the same augmented station catalogue as the existing gmag path."""
+        _install_gmag_runtime_compatibility()
+        from gmag import utils as gmag_utils
+
+        catalogue_raw = _load_gmag_station_catalogue_compat(gmag_utils)
+        catalogue = gmag_downloader.standardize_catalogue(catalogue_raw)
+        catalogue = gmag_downloader.canonicalize_carisma_alias_rows(catalogue)
+        catalogue = gmag_downloader.merge_missing_station_catalogues(
+            catalogue, gmag_downloader.built_in_carisma_catalogue()
+        )
+        catalogue = gmag_downloader.merge_missing_station_catalogues(
+            catalogue, gmag_downloader.built_in_general_supplements()
+        )
+        return gmag_downloader.merge_station_catalogues(
+            catalogue, gmag_downloader.built_in_magstar_catalogue()
+        )
+
+    @staticmethod
+    def _load_supermag_station_networks(path: str) -> dict[str, str]:
+        """Read operator/network names from the distributed SuperMAG table."""
+        networks: dict[str, str] = {}
+        in_table = False
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for raw_line in handle:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                upper = line.upper()
+                if upper.startswith("IAGA") and "GEOLON" in upper and "GEOLAT" in upper:
+                    in_table = True
+                    continue
+                if not in_table or line.startswith("="):
+                    continue
+                parts = raw_line.rstrip("\r\n").split("\t")
+                if len(parts) < 3:
+                    parts = line.split()
+                if len(parts) < 3:
+                    continue
+                code = parts[0].strip().upper()
+                operators = [
+                    value.strip().strip('"')
+                    for value in parts[8:]
+                    if value.strip().strip('"')
+                ]
+                networks[code] = "; ".join(operators)
+        return networks
+
+    @classmethod
+    def _matching_supermag_metadata_code(
+        cls,
+        station: Any,
+        metadata: dict[str, viewer.StationMetadata],
+    ) -> Optional[str]:
+        target_key = cls._combined_station_key(station.code)
+        for code in metadata:
+            if cls._combined_station_key(code) == target_key:
+                return code
+        for code, item in metadata.items():
+            if (
+                abs(float(station.glat) - float(item.glat)) <= 0.05
+                and abs(
+                    float(viewer.normalize_longitude(station.glon - item.glon))
+                ) <= 0.05
+            ):
+                return code
+        return None
+
+    @classmethod
+    def _build_combined_candidate_inventory(
+        cls,
+        supermag_codes: list[str],
+        supermag_metadata: dict[str, viewer.StationMetadata],
+        supermag_networks: dict[str, str],
+        gmag_catalogue: list[Any],
+        context: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Return one deduplicated union row for every source candidate."""
+        candidates: list[dict[str, Any]] = []
+        by_key: dict[str, dict[str, Any]] = {}
+
+        for raw_code in sorted(set(supermag_codes)):
+            code = str(raw_code).strip().upper()
+            item = supermag_metadata.get(code)
+            if item is None:
+                continue
+            key = cls._combined_station_key(code)
+            candidate = {
+                "identity": key,
+                "station": code,
+                "station_name": item.name or code,
+                "glat": float(item.glat),
+                "glon": float(item.glon),
+                "supermag_code": code,
+                "supermag_network": supermag_networks.get(code, ""),
+                "supermag_in_inventory": True,
+                "supermag_attempted": True,
+                "supermag_status": "pending",
+                "supermag_reason": "",
+                "gmag_code": "",
+                "gmag_network": "",
+                "gmag_station_name": "",
+                "gmag_status": "not applicable",
+                "fallback_to_gmag": False,
+                "fallback_reason": "",
+                "selected_source": "",
+            }
+            candidates.append(candidate)
+            by_key[key] = candidate
+
+        for station in gmag_catalogue:
+            if not cls._station_inside_requested_region(
+                float(station.glat), float(station.glon), context
+            ):
+                continue
+            key = cls._combined_station_key(station.code)
+            candidate = by_key.get(key)
+            if candidate is None:
+                candidate = next(
+                    (
+                        row
+                        for row in candidates
+                        if abs(float(station.glat) - float(row["glat"])) <= 0.05
+                        and abs(
+                            float(
+                                viewer.normalize_longitude(
+                                    station.glon - float(row["glon"])
+                                )
+                            )
+                        ) <= 0.05
+                    ),
+                    None,
+                )
+            if candidate is None:
+                supermag_code = cls._matching_supermag_metadata_code(
+                    station, supermag_metadata
+                )
+                meta = supermag_metadata.get(supermag_code or "")
+                candidate = {
+                    "identity": key,
+                    "station": str(station.code).strip().upper(),
+                    "station_name": (
+                        meta.name if meta is not None and meta.name else station.station_name
+                    ),
+                    "glat": float(station.glat),
+                    "glon": float(station.glon),
+                    "supermag_code": supermag_code or "",
+                    "supermag_network": supermag_networks.get(supermag_code or "", ""),
+                    "supermag_in_inventory": False,
+                    "supermag_attempted": True,
+                    "supermag_status": "unavailable",
+                    "supermag_reason": (
+                        "SuperMAG interval inventory did not list this station"
+                    ),
+                    "gmag_code": "",
+                    "gmag_network": "",
+                    "gmag_station_name": "",
+                    "gmag_status": "pending",
+                    "fallback_to_gmag": False,
+                    "fallback_reason": "",
+                    "selected_source": "",
+                }
+                candidates.append(candidate)
+                by_key[key] = candidate
+            candidate["gmag_code"] = str(station.code).strip().upper()
+            candidate["gmag_network"] = str(station.array_name).strip()
+            candidate["gmag_station_name"] = str(station.station_name).strip()
+            candidate["gmag_status"] = "pending"
+
+        return sorted(
+            candidates,
+            key=lambda row: (-float(row["glat"]), float(row["glon"]), row["station"]),
+        )
+
+    def _combined_inventory_and_supermag_worker(
+        self, context: dict[str, Any]
+    ) -> None:
+        """Inventory first; download SuperMAG after the priority GMAG request."""
+        try:
+            if not context.get("inventory_ready"):
+                self._combined_log(context, "Loading station catalogues")
+                metadata = viewer.load_station_metadata(context["metadata_path"])
+                networks = self._load_supermag_station_networks(context["metadata_path"])
+                gmag_catalogue = self._combined_gmag_catalogue()
+                if self._download_stop_event.is_set():
+                    raise viewer.DownloadCancelled("Download stopped by the user.")
+                inventory_warning = None
+                try:
+                    self._combined_log(context, "SuperMAG inventory request starting")
+                    inventory = viewer.fetch_inventory(
+                        context["start"], context["end"], context["logon"],
+                        progress_callback=lambda attempt, attempts, text: self._thread_status(
+                            f"{text} for combined inventory ({attempt}/{attempts})…", 1.0
+                        ),
+                        stop_event=self._download_stop_event,
+                    )
+                except viewer.DownloadCancelled:
+                    raise
+                except Exception as exc:
+                    inventory_warning = viewer.summarize_supermag_api_error(exc)
+                    inventory = list(metadata)
+                    self._combined_log(context, f"SuperMAG inventory fallback: {inventory_warning}")
+
+                supermag_codes = viewer.geographic_filter(
+                    inventory, metadata,
+                    context["lat_min"], context["lat_max"],
+                    context["lon_west"], context["lon_east"],
+                )
+                candidates = self._build_combined_candidate_inventory(
+                    supermag_codes, metadata, networks, gmag_catalogue, context
+                )
+                if not candidates:
+                    raise ValueError(
+                        "Neither the SuperMAG nor GMAG station database contains "
+                        "candidate stations inside the requested region."
+                    )
+                context["candidates"] = candidates
+                context["supermag_metadata"] = metadata
+                context["supermag_codes"] = supermag_codes
+                context["supermag_inventory_warning"] = inventory_warning
+                context["inventory_ready"] = True
+                if self._download_stop_event.is_set():
+                    raise viewer.DownloadCancelled("Download stopped by the user.")
+                self._combined_log(context, f"Inventory ready: {len(candidates)} candidates")
+                self.root.after(0, self._begin_combined_gmag_download)
+                return
+
+            metadata = context["supermag_metadata"]
+            supermag_codes = context["supermag_codes"]
+            inventory_warning = context.get("supermag_inventory_warning")
+            self._thread_status(
+                f"GMAG request complete; checking SuperMAG for "
+                f"{len(supermag_codes)} interval-available stations…",
+                2.0,
+            )
+
+            def progress(done: int, total: int, text: str) -> None:
+                percent = 2.0 + (done / max(total, 1)) * 43.0
+                self._thread_status(
+                    f"{text} [SuperMAG 1-minute] ({done}/{total})", percent
+                )
+
+            if supermag_codes:
+                self._combined_log(context, f"SuperMAG station retrieval starting: {len(supermag_codes)}")
+                all_data, failures = viewer.fetch_many_stations(
+                    context["start"],
+                    context["end"],
+                    context["logon"],
+                    supermag_codes,
+                    high_resolution=False,
+                    progress_callback=progress,
+                    stop_event=self._download_stop_event,
+                )
+            else:
+                all_data, failures = {}, {}
+            self._combined_log(context, f"SuperMAG retrieval finished: {len(all_data)} stations, {len(failures)} failures")
+            interval_start = viewer.datetime_to_unix_seconds(context["start"])
+            interval_end = viewer.datetime_to_unix_seconds(context["end"])
+            for code, record in list(all_data.items()):
+                times = np.asarray(record.get("tval", []), dtype=float)
+                values = np.asarray(record.get("nez", []), dtype=float)
+                in_interval = (
+                    np.isfinite(times)
+                    & (times >= interval_start)
+                    & (times <= interval_end)
+                )
+                usable = (
+                    values.ndim == 2
+                    and values.shape[0] == len(times)
+                    and values.shape[1] == 3
+                    and np.any(np.isfinite(values[in_interval]))
+                )
+                if not usable:
+                    all_data.pop(code)
+                    failures[code] = (
+                        "SuperMAG returned no finite N/E/Z data in the requested interval"
+                    )
+            context["supermag_native_cadence"] = {
+                self._combined_station_key(code): float(
+                    record.get("median_cadence_seconds", np.nan)
+                )
+                for code, record in all_data.items()
+            }
+            if self._download_stop_event.is_set():
+                raise viewer.DownloadCancelled("Download stopped by the user.")
+
+            loaded = None
+            if all_data:
+                temporary = Path(context["temporary_supermag"])
+                viewer.save_to_netcdf(
+                    self._mask_supermag_source_values(all_data),
+                    str(temporary),
+                    metadata,
+                    start=context["start"],
+                    end=context["end"],
+                    geographic_bounds=(
+                        context["lat_min"], context["lat_max"],
+                        context["lon_west"], context["lon_east"],
+                    ),
+                    requested_high_resolution=False,
+                    clean_vectors=False,
+                )
+                loaded = viewer.load_netcdf_file(str(temporary))
+            self.root.after(
+                0,
+                lambda: self._combined_supermag_inventory_finished(
+                    loaded, failures, inventory_warning
+                ),
+            )
+            self._combined_log(context, "SuperMAG worker completion queued")
+        except viewer.DownloadCancelled:
+            self._combined_log(context, "Combined worker cancelled")
+            self.root.after(0, self._download_cancelled)
+        except Exception as exc:
+            self._combined_log(context, f"Combined worker failed: {exc}")
+            print(
+                "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
+                file=sys.stderr,
+            )
+            self.root.after(
+                0,
+                lambda text=str(exc): (
+                    self._download_failed(text)
+                    if context.get("phase") == "supermag"
+                    else self._combined_inventory_failed(text)
+                ),
+            )
+
+    def _combined_supermag_inventory_finished(
+        self,
+        loaded: Optional[viewer.LoadedMagneticData],
+        failures: dict[str, str],
+        inventory_warning: Optional[str],
+    ) -> None:
+        context = self._combined_download_context
+        if context is None:
+            return
+        if self._download_stop_event.is_set():
+            self._download_cancelled()
+            return
+        context["supermag"] = loaded
+        context["supermag_failures"] = failures
+        context["inventory_warning"] = inventory_warning
+        successful = {
+            self._combined_station_key(str(code))
+            for code in (loaded.station_codes if loaded is not None else [])
+        }
+        for candidate in context.get("candidates", []):
+            if not candidate.get("supermag_in_inventory"):
+                continue
+            if self._combined_station_key(candidate["supermag_code"]) in successful:
+                candidate["supermag_status"] = "downloaded"
+            else:
+                candidate["supermag_status"] = "unavailable"
+                candidate["supermag_reason"] = failures.get(
+                    candidate["supermag_code"],
+                    "SuperMAG returned no usable data for the requested interval",
+                )
+        self._finalize_combined_download(
+            context.get("gmag"), context.get("gmag_note", "")
+        )
+
+    def _combined_inventory_failed(self, text: str) -> None:
+        context = self._combined_download_context
+        if context is None:
+            return
+        self.download_button.configure(state=viewer.tk.NORMAL)
+        self.stop_download_button.configure(state=viewer.tk.DISABLED)
+        self.progress_var.set(0.0)
+        self.status_var.set("Combined station-inventory query failed.")
+        self._cleanup_combined_temporary_files(context)
+        self._combined_download_context = None
+        viewer.messagebox.showerror("Combined download", text)
+
+    def _combined_gmag_argv(
+        self, context: dict[str, Any], output_path: Path
+    ) -> list[str]:
+        baseline = context["baseline"]
+        argv = [
+            "--start", context["start"].isoformat(),
+            "--end", context["end"].isoformat(),
+            "--cadence-mode", "1min",
+            "--data-mode", "perturbation",
+            "--lat-min", str(context["lat_min"]),
+            "--lat-max", str(context["lat_max"]),
+            "--lon-min", str(context.get("gmag_download_lon_west", context["lon_west"])),
+            "--lon-max", str(context.get("gmag_download_lon_east", context["lon_east"])),
+            "--max-native-cadence-seconds", "60.1",
+            "--output", str(output_path),
+            "--yes",
+        ]
+        if baseline[0]:
+            argv.extend(["--quiet-start", baseline[0], "--quiet-end", baseline[1]])
+        else:
+            argv.extend(["--quiet-start", "", "--quiet-end", ""])
+        stations = list(context.get("requested_gmag_stations", []))
+        if stations:
+            argv.extend(["--stations", *stations])
+        return argv
+
+    def _combined_missing_gmag_stations(
+        self,
+        supermag: Optional[viewer.LoadedMagneticData],
+        context: dict[str, Any],
+    ) -> list[str]:
+        """Request every eligible GMAG station, regardless of SuperMAG coverage."""
+        del supermag
+        return sorted(
+            {
+                str(candidate["gmag_code"]).strip().upper()
+                for candidate in context.get("candidates", [])
+                if candidate.get("gmag_code")
+            }
+        )
+
+    def _begin_combined_gmag_download(self) -> None:
+        context = self._combined_download_context
+        if context is None:
+            return
+        if self._download_stop_event.is_set():
+            self._download_cancelled()
+            return
+        self._combined_log(context, "GMAG stage starting")
+        missing_stations = self._combined_missing_gmag_stations(
+            context.get("supermag"), context
+        )
+        context["requested_gmag_stations"] = missing_stations
+        context["missing_gmag_station_count"] = len(missing_stations)
+        if not missing_stations:
+            self._combined_log(context, "No GMAG candidates; starting SuperMAG stage")
+            self._begin_combined_supermag_download()
+            return
+        if float(context["lon_west"]) > float(context["lon_east"]):
+            # The existing GMAG downloader accepts one ordinary longitude
+            # interval.  Query the full longitude range for a crossing request;
+            # the merge below applies the exact requested geographic filter.
+            context["gmag_download_lon_west"] = -180.0
+            context["gmag_download_lon_east"] = 180.0
+        output_directory = Path(context["combined_path"]).parent
+        output_directory.mkdir(parents=True, exist_ok=True)
+        handle = tempfile.NamedTemporaryFile(
+            prefix=".exploremag_gmag_1min_",
+            suffix=".nc",
+            dir=output_directory,
+            delete=False,
+        )
+        handle.close()
+        temporary_output = Path(handle.name)
+        temporary_output.unlink(missing_ok=True)
+        context["temporary_paths"].extend(
+            [
+                temporary_output,
+                temporary_output.with_name(
+                    temporary_output.stem + "_station_report.csv"
+                ),
+                _APPLICATION_ROOT / (temporary_output.stem + "_station_report.csv"),
+                temporary_output.with_name(
+                    temporary_output.stem + "_accepted_station_map.png"
+                ),
+            ]
+        )
+        context["gmag_report_path"] = temporary_output.with_name(
+            temporary_output.stem + "_station_report.csv"
+        )
+        context["phase"] = "gmag"
+        self._gmag_download_active = True
+        self._gmag_progress_current = 0
+        self._gmag_progress_total = 0
+        self.download_button.configure(state=viewer.tk.DISABLED)
+        self.stop_download_button.configure(state=viewer.tk.NORMAL)
+        self.progress_var.set(2.0)
+        self.status_var.set(
+            f"SuperMAG inventory complete; requesting priority GMAG data for "
+            f"{len(missing_stations)} station(s) at one-minute cadence…"
+        )
+        argv = self._combined_gmag_argv(context, temporary_output)
+        self._combined_log(
+            context,
+            f"GMAG request: {len(missing_stations)} stations, "
+            f"lat {context['lat_min']}..{context['lat_max']}, "
+            f"lon {context.get('gmag_download_lon_west', context['lon_west'])}.."
+            f"{context.get('gmag_download_lon_east', context['lon_east'])}",
+        )
+        self._download_thread = threading.Thread(
+            target=self._gmag_download_worker,
+            args=(argv, temporary_output, "1min"),
+            daemon=True,
+        )
+        self._download_thread.start()
+
+    def _begin_combined_supermag_download(self) -> None:
+        context = self._combined_download_context
+        if context is None:
+            return
+        if self._download_stop_event.is_set():
+            self._download_cancelled()
+            return
+        self._combined_log(context, "SuperMAG stage starting")
+        context["phase"] = "supermag"
+        self.download_button.configure(state=viewer.tk.DISABLED)
+        self.stop_download_button.configure(state=viewer.tk.NORMAL)
+        self.status_var.set("Checking SuperMAG minute coverage after GMAG…")
+        self._download_thread = threading.Thread(
+            target=self._combined_inventory_and_supermag_worker,
+            args=(context,), daemon=True,
+        )
+        self._download_thread.start()
+
+    @staticmethod
+    def _combined_station_key(code: str) -> str:
+        normalized = str(code).strip().upper()
+        normalized = gmag_downloader.CARISMA_ALIAS_TO_CANONICAL.get(
+            normalized, normalized
+        )
+        for catalogue_code, fallbacks in (
+            gmag_downloader.STATION_CODE_FALLBACKS.items()
+        ):
+            fallback_codes = {value[0].upper() for value in fallbacks}
+            if normalized == catalogue_code.upper() or normalized in fallback_codes:
+                return catalogue_code.upper()
+        return normalized
+
+    @staticmethod
+    def _station_inside_requested_region(
+        latitude: float,
+        longitude: float,
+        context: dict[str, Any],
+    ) -> bool:
+        if not (np.isfinite(latitude) and np.isfinite(longitude)):
+            return False
+        if not float(context["lat_min"]) <= latitude <= float(context["lat_max"]):
+            return False
+        longitude = float(viewer.normalize_longitude(longitude))
+        west = float(context.get("gmag_query_lon_west", context["lon_west"]))
+        east = float(context.get("gmag_query_lon_east", context["lon_east"]))
+        if abs(east - west) >= 360.0:
+            return True
+        west = float(viewer.normalize_longitude(west))
+        east = float(viewer.normalize_longitude(east))
+        return west <= longitude <= east if west <= east else longitude >= west or longitude <= east
+
+    @staticmethod
+    def _loaded_station_record(
+        data: viewer.LoadedMagneticData, station_index: int
+    ) -> dict[str, np.ndarray]:
+        seconds = np.asarray(
+            [viewer.datetime_to_unix_seconds(value) for value in data.times],
+            dtype=float,
+        )
+        # Both source modes nominally produce exact minute marks.  Snap tiny
+        # timestamp differences so their grids merge without duplicate times.
+        seconds = np.rint(seconds / 60.0) * 60.0
+        seconds, unique_indices = np.unique(seconds, return_index=True)
+        nez = np.asarray(data.nez[station_index], dtype=float)[unique_indices]
+        if data.geo is None:
+            geo = np.full_like(nez, np.nan)
+        else:
+            geo = np.asarray(data.geo[station_index], dtype=float)[unique_indices]
+        return {
+            "tval": seconds,
+            "nez": nez,
+            "geo": geo,
+            "median_cadence_seconds": 60.0,
+        }
+
+    @staticmethod
+    def _read_gmag_baseline_metadata(path: Path) -> dict[str, dict[str, Any]]:
+        """Read the baseline provenance written by the existing GMAG worker."""
+        metadata: dict[str, dict[str, Any]] = {}
+        with viewer.Dataset(str(path), "r") as dataset:
+            codes = viewer.decode_station_names(dataset["station"][:])
+            methods = (
+                viewer.decode_station_names(dataset["baseline_method"][:])
+                if "baseline_method" in dataset.variables
+                else np.asarray([""] * len(codes), dtype=str)
+            )
+            timestamps = (
+                viewer.decode_station_names(dataset["baseline_timestamp"][:])
+                if "baseline_timestamp" in dataset.variables
+                else np.asarray([""] * len(codes), dtype=str)
+            )
+            baselines = (
+                np.asarray(
+                    np.ma.filled(dataset["subtracted_baseline"][:], np.nan),
+                    dtype=float,
+                )
+                if "subtracted_baseline" in dataset.variables
+                else np.full((len(codes), 3), np.nan, dtype=float)
+            )
+            for index, code in enumerate(codes):
+                method = str(methods[index]).strip()
+                metadata[str(code).strip().upper()] = {
+                    "method": method,
+                    "timestamp": str(timestamps[index]).strip(),
+                    "subtracted_baseline": np.asarray(
+                        baselines[index], dtype=float
+                    ),
+                    "applied": method.lower() not in {"", "none"},
+                }
+        return metadata
+
+    @staticmethod
+    def _read_gmag_station_report(path: Path) -> list[dict[str, str]]:
+        if not path.is_file():
+            return []
+        with path.open("r", encoding="utf-8", newline="") as handle:
+            return [dict(row) for row in csv.DictReader(handle)]
+
+    @classmethod
+    def _combined_candidate_for_station(
+        cls,
+        code: str,
+        latitude: float,
+        longitude: float,
+        candidates: list[dict[str, Any]],
+        source: str,
+    ) -> Optional[dict[str, Any]]:
+        code_field = "supermag_code" if source == "SuperMAG" else "gmag_code"
+        target_key = cls._combined_station_key(code)
+        for candidate in candidates:
+            candidate_code = str(candidate.get(code_field, ""))
+            if candidate_code and cls._combined_station_key(candidate_code) == target_key:
+                return candidate
+        return next(
+            (
+                candidate
+                for candidate in candidates
+                if abs(float(candidate["glat"]) - latitude) <= 0.05
+                and abs(
+                    float(
+                        viewer.normalize_longitude(
+                            float(candidate["glon"]) - longitude
+                        )
+                    )
+                ) <= 0.05
+            ),
+            None,
+        )
+
+    @classmethod
+    def _gmag_report_row_for_candidate(
+        cls,
+        candidate: dict[str, Any],
+        rows: list[dict[str, str]],
+    ) -> Optional[dict[str, str]]:
+        target_key = cls._combined_station_key(candidate.get("gmag_code", ""))
+        for row in rows:
+            if cls._combined_station_key(row.get("station", "")) == target_key:
+                return row
+        return next(
+            (
+                row
+                for row in rows
+                if row.get("glat") and row.get("glon")
+                and abs(float(row["glat"]) - float(candidate["glat"])) <= 0.05
+                and abs(
+                    float(
+                        viewer.normalize_longitude(
+                            float(row["glon"]) - float(candidate["glon"])
+                        )
+                    )
+                ) <= 0.05
+            ),
+            None,
+        )
+
+    def _write_combined_station_report(self, context: dict[str, Any]) -> Path:
+        """Write one source-selection and processing row for every union candidate."""
+        report_path = Path(context["combined_path"]).with_name(
+            Path(context["combined_path"]).stem + "_station_report.csv"
+        )
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        gmag_rows = context.get("gmag_report_rows", [])
+        fieldnames = [
+            "station", "station_name", "network_name", "glat", "glon",
+            "in_supermag_interval_inventory", "in_gmag_inventory",
+            "selected_data_source", "selected_network",
+            "native_cadence_seconds", "processed_output_cadence_seconds",
+            "status", "availability_detail", "supermag_attempted",
+            "supermag_status", "supermag_detail", "fallback_to_gmag",
+            "fallback_reason", "gmag_status", "gmag_detail",
+            "coverage_fraction", "quiet_native_cadence_seconds",
+            "quiet_coverage_fraction", "baseline_method", "baseline_timestamp",
+            "subtracted_n_nt", "subtracted_e_nt", "subtracted_z_nt",
+            "output_resampling",
+            "supermag_fill_samples",
+        ]
+        with report_path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fieldnames)
+            writer.writeheader()
+            for candidate in context.get("candidates", []):
+                selected = candidate.get("selected_source", "")
+                gmag_row = self._gmag_report_row_for_candidate(candidate, gmag_rows)
+                if selected == "SuperMAG":
+                    native = context.get("supermag_native_cadence", {}).get(
+                        self._combined_station_key(candidate.get("supermag_code", "")),
+                        60.0,
+                    )
+                    output = 60.0
+                    status = "downloaded"
+                    network = candidate.get("supermag_network", "")
+                    baseline_method = (
+                        "none (SuperMAG magnetic perturbation product; no additional "
+                        "ExploreMag baseline subtraction)"
+                    )
+                    availability = "Usable SuperMAG data selected"
+                elif selected in {"gmag", "gmag + SuperMAG"}:
+                    native = (gmag_row or {}).get("native_cadence_seconds", "")
+                    output = (gmag_row or {}).get("output_cadence_seconds", 60.0)
+                    status = "downloaded"
+                    network = candidate.get("gmag_network", "")
+                    baseline_method = (gmag_row or {}).get("baseline_method", "")
+                    availability = (
+                        "GMAG selected; observed SuperMAG filled compatible minute gaps"
+                        if selected == "gmag + SuperMAG" else
+                        "GMAG selected as the priority source"
+                    )
+                else:
+                    native = (gmag_row or {}).get("native_cadence_seconds", "")
+                    output = (gmag_row or {}).get("output_cadence_seconds", "")
+                    status = "unavailable from both sources"
+                    network = candidate.get("gmag_network", "") or candidate.get(
+                        "supermag_network", ""
+                    )
+                    baseline_method = (gmag_row or {}).get("baseline_method", "")
+                    availability = (
+                        "Neither SuperMAG nor gmag provided usable data for the "
+                        "requested interval"
+                    )
+                writer.writerow(
+                    {
+                        "station": candidate.get("selected_station", candidate["station"]),
+                        "station_name": (
+                            candidate.get("gmag_station_name", "")
+                            if selected in {"gmag", "gmag + SuperMAG"}
+                            else candidate.get("station_name", "")
+                        ),
+                        "network_name": network,
+                        "glat": candidate["glat"],
+                        "glon": candidate["glon"],
+                        "in_supermag_interval_inventory": bool(
+                            candidate.get("supermag_in_inventory")
+                        ),
+                        "in_gmag_inventory": bool(candidate.get("gmag_code")),
+                        "selected_data_source": selected,
+                        "selected_network": network,
+                        "native_cadence_seconds": native,
+                        "processed_output_cadence_seconds": output,
+                        "status": status,
+                        "availability_detail": availability,
+                        "supermag_attempted": bool(candidate.get("supermag_attempted")),
+                        "supermag_status": candidate.get("supermag_status", ""),
+                        "supermag_detail": candidate.get("supermag_reason", ""),
+                        "fallback_to_gmag": bool(candidate.get("fallback_to_gmag")),
+                        "fallback_reason": candidate.get("fallback_reason", ""),
+                        "gmag_status": candidate.get("gmag_status", ""),
+                        "gmag_detail": (gmag_row or {}).get("reason", ""),
+                        "coverage_fraction": (gmag_row or {}).get(
+                            "coverage_fraction", ""
+                        ),
+                        "quiet_native_cadence_seconds": (gmag_row or {}).get(
+                            "quiet_native_cadence_seconds", ""
+                        ),
+                        "quiet_coverage_fraction": (gmag_row or {}).get(
+                            "quiet_coverage_fraction", ""
+                        ),
+                        "baseline_method": baseline_method,
+                        "baseline_timestamp": (gmag_row or {}).get(
+                            "baseline_timestamp", ""
+                        ),
+                        "subtracted_n_nt": (gmag_row or {}).get("subtracted_n_nt", 0.0 if selected == "SuperMAG" else ""),
+                        "subtracted_e_nt": (gmag_row or {}).get("subtracted_e_nt", 0.0 if selected == "SuperMAG" else ""),
+                        "subtracted_z_nt": (gmag_row or {}).get("subtracted_z_nt", 0.0 if selected == "SuperMAG" else ""),
+                        "output_resampling": (gmag_row or {}).get(
+                            "output_resampling",
+                            "SuperMAG standard one-minute product retained" if selected == "SuperMAG" else "",
+                        ),
+                        "supermag_fill_samples": candidate.get("supermag_fill_samples", 0),
+                    }
+                )
+        context["combined_report_path"] = report_path
+        return report_path
+
+    @staticmethod
+    def _merge_priority_vectors(
+        gmag_record: dict[str, np.ndarray],
+        supermag_record: dict[str, np.ndarray],
+        baseline_method: str,
+    ) -> tuple[dict[str, np.ndarray], np.ndarray]:
+        """Fill complete GMAG vector gaps with original SuperMAG NEZ.
+
+        No time interpolation or SuperMAG baseline adjustment is performed.
+        A stable overlap is required to check component compatibility.
+        """
+        g_time = np.asarray(gmag_record["tval"], dtype=float)
+        s_time = np.asarray(supermag_record["tval"], dtype=float)
+        time = np.union1d(g_time, s_time)
+        g_positions = np.searchsorted(time, g_time)
+        s_positions = np.searchsorted(time, s_time)
+        g_nez = np.full((len(time), 3), np.nan)
+        s_nez = np.full_like(g_nez, np.nan)
+        g_geo = np.full_like(g_nez, np.nan)
+        s_geo = np.full_like(g_nez, np.nan)
+        g_nez[g_positions] = gmag_record["nez"]
+        s_nez[s_positions] = supermag_record["nez"]
+        g_geo[g_positions] = gmag_record["geo"]
+        s_geo[s_positions] = supermag_record["geo"]
+        source = np.where(np.isfinite(g_nez).any(axis=1), 1, 0).astype(np.uint8)
+        method = str(baseline_method).strip().lower()
+        if not method or method.startswith("none") or "unknown" in method:
+            return {"tval": time, "nez": g_nez, "geo": g_geo}, source
+        overlap = np.isfinite(g_nez).all(axis=1) & np.isfinite(s_nez).all(axis=1)
+        if np.count_nonzero(overlap) < 5:
+            return {"tval": time, "nez": g_nez, "geo": g_geo}, source
+        difference = s_nez[overlap] - g_nez[overlap]
+        # Check whether the source difference stays stable without calculating
+        # or applying a baseline offset to the SuperMAG measurements.
+        residual = np.abs(difference - difference[0])
+        scatter = 1.4826 * np.median(residual, axis=0)
+        if np.any(scatter > 20.0) or np.any(np.quantile(residual, 0.9, axis=0) > 30.0):
+            return {"tval": time, "nez": g_nez, "geo": g_geo}, source
+        fill = (
+            ~np.isfinite(g_nez).any(axis=1)
+            & np.isfinite(s_nez).all(axis=1)
+        )
+        # A local overlap on either side must agree with the source difference;
+        # otherwise the handoff could add a source-dependent step.
+        starts = np.flatnonzero(fill & np.r_[True, ~fill[:-1]])
+        ends = np.flatnonzero(fill & np.r_[~fill[1:], True])
+        for start, end in zip(starts, ends):
+            neighbors = []
+            before = np.flatnonzero(overlap[:start])
+            after = np.flatnonzero(overlap[end + 1:]) + end + 1
+            if before.size and time[start] - time[before[-1]] <= 1800.0:
+                neighbors.append(before[-1])
+            if after.size and time[after[0]] - time[end] <= 1800.0:
+                neighbors.append(after[0])
+            tolerance = np.maximum(10.0, 4.0 * scatter)
+            if not neighbors or np.any(residual[np.searchsorted(
+                np.flatnonzero(overlap), neighbors
+            )] > tolerance):
+                fill[start:end + 1] = False
+        if not np.any(fill):
+            return {"tval": time, "nez": g_nez, "geo": g_geo}, source
+        merged = g_nez.copy()
+        merged[fill] = s_nez[fill]
+        # GEO is a different coordinate frame; retain GMAG GEO where present.
+        # SuperMAG GEO is left missing for filled rows to preserve the existing
+        # combined-file component convention.
+        source[fill] = 2
+        return {"tval": time, "nez": merged, "geo": g_geo}, source
+
+    def _write_combined_netcdf(
+        self,
+        supermag: Optional[viewer.LoadedMagneticData],
+        gmag: Optional[viewer.LoadedMagneticData],
+        context: dict[str, Any],
+    ) -> tuple[viewer.LoadedMagneticData, int, int]:
+        all_data: dict[str, dict[str, np.ndarray]] = {}
+        metadata: dict[str, viewer.StationMetadata] = {}
+        sources: dict[str, str] = {}
+        station_names: dict[str, str] = {}
+        network_names: dict[str, str] = {}
+        native_cadences: dict[str, float] = {}
+        baseline_metadata: dict[str, dict[str, Any]] = {}
+        provenance: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        candidates = context.get("candidates", [])
+
+        gmag_added = 0
+        if gmag is not None:
+            for index, raw_code in enumerate(gmag.station_codes):
+                code = str(raw_code).strip().upper()
+                latitude = float(gmag.glat[index])
+                longitude = float(gmag.glon[index])
+                if not self._station_inside_requested_region(
+                    latitude, longitude, context
+                ):
+                    continue
+                if not np.isfinite(gmag.nez[index]).any():
+                    continue
+                output_code = code
+                number = 2
+                while output_code in all_data:
+                    output_code = f"{code}_{number}"
+                    number += 1
+                all_data[output_code] = self._loaded_station_record(gmag, index)
+                gmag_rows = np.isfinite(all_data[output_code]["nez"]).any(axis=1)
+                provenance[output_code] = (
+                    all_data[output_code]["tval"],
+                    np.where(gmag_rows, 1, 0).astype(np.uint8),
+                )
+                metadata[output_code] = viewer.StationMetadata(
+                    output_code, latitude, longitude
+                )
+                sources[output_code] = "gmag"
+                candidate = self._combined_candidate_for_station(
+                    code, latitude, longitude, candidates, "gmag"
+                )
+                if candidate is not None:
+                    candidate["selected_source"] = "gmag"
+                    candidate["selected_station"] = output_code
+                    candidate["gmag_status"] = "downloaded"
+                    candidate["fallback_to_gmag"] = False
+                    candidate["fallback_reason"] = ""
+                    station_names[output_code] = (
+                        candidate.get("gmag_station_name")
+                        or candidate.get("station_name")
+                        or output_code
+                    )
+                    network_names[output_code] = candidate.get("gmag_network", "")
+                    report_row = self._gmag_report_row_for_candidate(
+                        candidate, context.get("gmag_report_rows", [])
+                    )
+                    try:
+                        native_cadences[output_code] = float(
+                            (report_row or {}).get("native_cadence_seconds", np.nan)
+                        )
+                    except (TypeError, ValueError):
+                        native_cadences[output_code] = np.nan
+                else:
+                    station_names[output_code] = output_code
+                    network_names[output_code] = ""
+                    native_cadences[output_code] = np.nan
+                gmag_baselines = context.get("gmag_baseline_metadata", {})
+                baseline_metadata[output_code] = gmag_baselines.get(
+                    code,
+                    {
+                        "method": "unknown (GMAG perturbation workflow)",
+                        "timestamp": "",
+                        "subtracted_baseline": np.full(3, np.nan, dtype=float),
+                        "applied": True,
+                    },
+                )
+                gmag_added += 1
+
+        supermag_added = 0
+        if supermag is not None:
+            for index, raw_code in enumerate(supermag.station_codes):
+                code = str(raw_code).strip().upper()
+                latitude = float(supermag.glat[index])
+                longitude = float(supermag.glon[index])
+                if not self._station_inside_requested_region(latitude, longitude, context):
+                    continue
+                record = self._loaded_station_record(supermag, index)
+                match = next(
+                    (
+                        name for name, meta in metadata.items()
+                        if self._combined_station_key(name) == self._combined_station_key(code)
+                        or (abs(meta.glat - latitude) <= 0.05 and abs(float(
+                            viewer.normalize_longitude(meta.glon - longitude)
+                        )) <= 0.05)
+                    ), None,
+                )
+                candidate = self._combined_candidate_for_station(
+                    code, latitude, longitude, candidates, "SuperMAG"
+                )
+                if match is not None:
+                    method = baseline_metadata[match]["method"]
+                    merged, flags = self._merge_priority_vectors(
+                        all_data[match], record, method
+                    )
+                    all_data[match] = merged
+                    provenance[match] = (merged["tval"], flags)
+                    if np.any(flags == 2):
+                        sources[match] = "gmag + SuperMAG"
+                        if candidate is not None:
+                            candidate["selected_source"] = "gmag + SuperMAG"
+                            candidate["selected_station"] = match
+                            candidate["supermag_fill_samples"] = int(np.sum(flags == 2))
+                    continue
+                if not np.isfinite(record["nez"]).any():
+                    continue
+                output_code = code
+                number = 2
+                while output_code in all_data:
+                    output_code = f"{code}_{number}"
+                    number += 1
+                all_data[output_code] = record
+                rows = np.isfinite(record["nez"]).any(axis=1)
+                provenance[output_code] = (
+                    record["tval"], np.where(rows, 2, 0).astype(np.uint8)
+                )
+                metadata[output_code] = viewer.StationMetadata(
+                    output_code, latitude, longitude
+                )
+                sources[output_code] = "SuperMAG"
+                station_names[output_code] = (
+                    candidate.get("station_name", code) if candidate else code
+                )
+                network_names[output_code] = (
+                    candidate.get("supermag_network", "") if candidate else ""
+                )
+                native_cadences[output_code] = context.get(
+                    "supermag_native_cadence", {}
+                ).get(self._combined_station_key(code), 60.0)
+                baseline_metadata[output_code] = {
+                    "method": "none (SuperMAG API magnetic perturbation product)",
+                    "timestamp": "",
+                    "subtracted_baseline": np.zeros(3, dtype=float),
+                    "applied": False,
+                }
+                if candidate is not None:
+                    candidate["selected_source"] = "SuperMAG"
+                    candidate["selected_station"] = output_code
+                    candidate["supermag_status"] = "downloaded"
+                supermag_added += 1
+
+        for candidate in candidates:
+            if candidate.get("gmag_code") and not candidate.get("selected_source"):
+                report_row = self._gmag_report_row_for_candidate(
+                    candidate, context.get("gmag_report_rows", [])
+                )
+                candidate["gmag_status"] = (
+                    (report_row or {}).get("status") or "unavailable"
+                )
+
+        if not all_data:
+            raise ValueError(
+                "Neither SuperMAG nor GMAG returned usable one-minute station data."
+            )
+        combined_path = Path(context["combined_path"])
+        viewer.save_to_netcdf(
+            all_data,
+            str(combined_path),
+            metadata,
+            start=context["start"],
+            end=context["end"],
+            geographic_bounds=(
+                context["lat_min"], context["lat_max"],
+                context.get("gmag_query_lon_west", context["lon_west"]),
+                context.get("gmag_query_lon_east", context["lon_east"]),
+            ),
+            requested_high_resolution=False,
+            clean_vectors=False,
+        )
+        with viewer.Dataset(str(combined_path), "a") as dataset:
+            dataset.title = "Combined SuperMAG and GMAG one-minute magnetometer data"
+            dataset.source = (
+                "GMAG station sources have minute-level priority; compatible "
+                "SuperMAG observations fill complete missing GMAG vectors"
+            )
+            dataset.magnetic_field_quantity = (
+                "baseline-corrected magnetic perturbation (dB), nT"
+            )
+            dataset.supermag_api_product = (
+                "SuperMAG data-api.php standard one-minute product requested with "
+                "the flag 'all'; N/E/Z values are read from the returned nez and "
+                "geo magnetic-perturbation fields"
+            )
+            dataset.supermag_baseline_treatment = (
+                "No ExploreMag baseline subtraction: SuperMAG N/E/Z are already "
+                "magnetic perturbations"
+            )
+            dataset.gmag_baseline_treatment = (
+                "GMAG absolute measurements are converted to perturbations by the "
+                "existing GMAG --data-mode perturbation workflow; per-station "
+                "baseline_method and subtracted_baseline record the operation"
+            )
+            dataset.cadence_mode = "1min"
+            dataset.output_cadence_seconds = 60.0
+            dataset.combination_rule = (
+                "GMAG has priority at each minute; calibrated observed SuperMAG "
+                "NEZ vectors fill complete GMAG vector gaps only when overlapping "
+                "perturbations establish compatible baselines; no gap interpolation"
+            )
+            source_variable = dataset.createVariable(
+                "data_source", str, ("station",)
+            )
+            station_codes = viewer.decode_station_names(dataset["station"][:])
+            source_variable[:] = np.asarray(
+                [sources[str(code)] for code in station_codes], dtype=object
+            )
+            source_variable.long_name = "source selected for each station"
+            sample_source = dataset.createVariable(
+                "data_source_by_time", "u1", ("station", "time"),
+                zlib=True, complevel=4,
+            )
+            sample_flags = np.zeros(
+                (len(station_codes), len(dataset.dimensions["time"])), dtype=np.uint8
+            )
+            common_time = np.asarray(dataset["time"][:], dtype=float)
+            for station_index, code in enumerate(station_codes):
+                station_time, flags = provenance[str(code)]
+                positions = np.searchsorted(common_time, station_time)
+                sample_flags[station_index, positions] = flags
+            sample_source[:] = sample_flags
+            sample_source.flag_values = np.asarray([0, 1, 2], dtype=np.uint8)
+            sample_source.flag_meanings = "missing gmag supermag"
+            station_name_variable = dataset.createVariable(
+                "station_name", str, ("station",)
+            )
+            network_name_variable = dataset.createVariable(
+                "network_name", str, ("station",)
+            )
+            native_cadence_variable = dataset.createVariable(
+                "native_cadence_seconds", "f4", ("station",), fill_value=np.nan
+            )
+            processed_cadence_variable = dataset.createVariable(
+                "processed_output_cadence_seconds", "f4", ("station",),
+                fill_value=np.nan,
+            )
+            station_name_variable[:] = np.asarray(
+                [station_names[str(code)] for code in station_codes], dtype=object
+            )
+            network_name_variable[:] = np.asarray(
+                [network_names[str(code)] for code in station_codes], dtype=object
+            )
+            native_cadence_variable[:] = np.asarray(
+                [native_cadences[str(code)] for code in station_codes], dtype=np.float32
+            )
+            processed_cadence_variable[:] = np.full(
+                len(station_codes), 60.0, dtype=np.float32
+            )
+            station_name_variable.long_name = "station name from the selected source inventory"
+            network_name_variable.long_name = "selected magnetometer network/operator"
+            native_cadence_variable.units = "s"
+            native_cadence_variable.long_name = "native cadence reported by the selected source"
+            processed_cadence_variable.units = "s"
+            processed_cadence_variable.long_name = "cadence in the combined output"
+            baseline_method_variable = dataset.createVariable(
+                "baseline_method", str, ("station",)
+            )
+            baseline_timestamp_variable = dataset.createVariable(
+                "baseline_timestamp", str, ("station",)
+            )
+            baseline_applied_variable = dataset.createVariable(
+                "baseline_subtraction_applied", "u1", ("station",)
+            )
+            subtracted_baseline_variable = dataset.createVariable(
+                "subtracted_baseline",
+                "f4",
+                ("station", "component"),
+                fill_value=np.nan,
+            )
+            station_baselines = [
+                baseline_metadata[str(code)] for code in station_codes
+            ]
+            baseline_method_variable[:] = np.asarray(
+                [item["method"] for item in station_baselines], dtype=object
+            )
+            baseline_timestamp_variable[:] = np.asarray(
+                [item["timestamp"] for item in station_baselines], dtype=object
+            )
+            baseline_applied_variable[:] = np.asarray(
+                [bool(item["applied"]) for item in station_baselines],
+                dtype=np.uint8,
+            )
+            subtracted_baseline_variable[:] = np.asarray(
+                [item["subtracted_baseline"] for item in station_baselines],
+                dtype=np.float32,
+            )
+            baseline_method_variable.long_name = (
+                "per-station baseline treatment before combination"
+            )
+            baseline_timestamp_variable.long_name = (
+                "timestamp of the subtracted GMAG first-sample baseline when applicable"
+            )
+            baseline_applied_variable.long_name = (
+                "1 when ExploreMag's GMAG workflow subtracted a baseline; "
+                "0 for the already-corrected SuperMAG perturbation product"
+            )
+            subtracted_baseline_variable.units = "nT"
+            subtracted_baseline_variable.long_name = (
+                "N/E/Z baseline subtracted by ExploreMag; zero for SuperMAG stations"
+            )
+        loaded = viewer.load_netcdf_file(str(combined_path))
+        return loaded, supermag_added, gmag_added
+
+    def _cleanup_combined_temporary_files(self, context: dict[str, Any]) -> None:
+        for path in context.get("temporary_paths", []):
+            try:
+                Path(path).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _finalize_combined_download(
+        self, gmag: Optional[viewer.LoadedMagneticData], gmag_note: str = ""
+    ) -> None:
+        context = self._combined_download_context
+        if context is None:
+            return
+        self._combined_log(context, "Combined NetCDF write starting")
+        try:
+            loaded, supermag_count, gmag_count = self._write_combined_netcdf(
+                context.get("supermag"), gmag, context
+            )
+            report_path = self._write_combined_station_report(context)
+            self.set_loaded_data(loaded)
+            self.download_button.configure(state=viewer.tk.NORMAL)
+            self.stop_download_button.configure(state=viewer.tk.DISABLED)
+            self._download_stop_event.clear()
+            self._gmag_download_active = False
+            self.progress_var.set(100.0)
+            filled_minutes = sum(
+                int(candidate.get("supermag_fill_samples", 0))
+                for candidate in context.get("candidates", [])
+            )
+            self.status_var.set(
+                f"Saved combined one-minute data: {gmag_count} GMAG stations, "
+                f"{supermag_count} SuperMAG-only stations, "
+                f"{filled_minutes} SuperMAG-filled minute gaps."
+            )
+            self._combined_log(context, "Combined NetCDF write completed")
+            details = (
+                f"Priority GMAG stations: {gmag_count}\n"
+                f"SuperMAG-only stations: {supermag_count}\n"
+                f"Compatible SuperMAG minute fills: {filled_minutes}\n"
+                f"Combined NetCDF:\n{context['combined_path']}\n\n"
+                f"Combined station report:\n{report_path}"
+            )
+            if context.get("supermag_error"):
+                details += f"\n\nSuperMAG note:\n{context['supermag_error']}"
+            if gmag_note:
+                details += f"\n\nGMAG note:\n{gmag_note}"
+            if context.get("gmag_baseline_metadata_warning"):
+                details += (
+                    "\n\nGMAG baseline-metadata note:\n"
+                    f"{context['gmag_baseline_metadata_warning']}"
+                )
+            viewer.messagebox.showinfo("Combined download complete", details)
+        except Exception as exc:
+            self._combined_log(context, f"Combined NetCDF write failed: {exc}")
+            report_note = ""
+            try:
+                report_path = self._write_combined_station_report(context)
+                report_note = f"\n\nCombined station report:\n{report_path}"
+            except Exception as report_exc:
+                report_note = f"\n\nStation report could not be written: {report_exc}"
+            self.download_button.configure(state=viewer.tk.NORMAL)
+            self.stop_download_button.configure(state=viewer.tk.DISABLED)
+            self.progress_var.set(0.0)
+            self.status_var.set("Combined one-minute download failed.")
+            viewer.messagebox.showerror("Combined download", str(exc) + report_note)
+        finally:
+            self._cleanup_combined_temporary_files(context)
+            self._combined_log(context, "Combined temporary files cleaned; worker sequence ended")
+            self._combined_download_context = None
+
+    def _download_finished(
+        self,
+        loaded: viewer.LoadedMagneticData,
+        output_path: str,
+        failures: dict[str, str],
+        selected_count: int,
+        inventory_warning: Optional[str] = None,
+        high_resolution: bool = False,
+    ) -> None:
+        context = self._combined_download_context
+        if context is None or context.get("phase") != "supermag":
+            super()._download_finished(
+                loaded, output_path, failures, selected_count,
+                inventory_warning, high_resolution
+            )
+            return
+        context["supermag"] = loaded
+        context["supermag_failures"] = failures
+        context["inventory_warning"] = inventory_warning
+        self._finalize_combined_download(
+            context.get("gmag"), context.get("gmag_note", "")
+        )
+
+    def _download_failed(self, error_text: str) -> None:
+        context = self._combined_download_context
+        if context is not None and context.get("phase") == "supermag":
+            context["supermag_error"] = error_text
+            self._finalize_combined_download(
+                context.get("gmag"), context.get("gmag_note", "")
+            )
+            return
+        super()._download_failed(error_text)
+
+    def _gmag_download_finished(
+        self,
+        loaded: viewer.LoadedMagneticData,
+        output_path: Path,
+        cadence_mode: str,
+    ) -> None:
+        context = self._combined_download_context
+        if context is not None and context.get("phase") == "gmag":
+            if self._download_stop_event.is_set():
+                self._gmag_download_cancelled()
+                return
+            self._combined_log(context, "GMAG completion callback received")
+            context["gmag_report_rows"] = self._read_gmag_station_report(
+                Path(context.get("gmag_report_path", ""))
+            )
+            try:
+                context["gmag_baseline_metadata"] = (
+                    self._read_gmag_baseline_metadata(Path(output_path))
+                )
+            except Exception as exc:
+                context["gmag_baseline_metadata"] = {}
+                context["gmag_baseline_metadata_warning"] = str(exc)
+            context["gmag"] = loaded
+            self._begin_combined_supermag_download()
+            return
+        super()._gmag_download_finished(loaded, output_path, cadence_mode)
+
+    def _gmag_download_failed(self, text: str) -> None:
+        context = self._combined_download_context
+        if context is not None and context.get("phase") == "gmag":
+            if self._download_stop_event.is_set():
+                self._gmag_download_cancelled()
+                return
+            self._combined_log(context, f"GMAG failure callback received: {text}")
+            context["gmag_report_rows"] = self._read_gmag_station_report(
+                Path(context.get("gmag_report_path", ""))
+            )
+            context["gmag"] = None
+            context["gmag_note"] = text
+            self._begin_combined_supermag_download()
+            return
+        super()._gmag_download_failed(text)
+
+    def _download_cancelled(self) -> None:
+        context = self._combined_download_context
+        if context is not None:
+            self._cleanup_combined_temporary_files(context)
+            self._combined_download_context = None
+        super()._download_cancelled()
+
+    def _gmag_download_cancelled(self) -> None:
+        context = self._combined_download_context
+        if context is not None:
+            self._cleanup_combined_temporary_files(context)
+            self._combined_download_context = None
+        super()._gmag_download_cancelled()
+
+    # ------------------------------------------------------------------
+    # Definitive-first, GSE-only CDAWeb data selection and cache metadata
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _metadata_scalar(value: Any, default: str = "") -> str:
+        if isinstance(value, (list, tuple)):
+            value = value[0] if value else default
+        try:
+            return str(np.asarray(value).reshape(-1)[0])
+        except Exception:
+            return str(default)
+
+    @classmethod
+    def _known_product(cls, dataset: str) -> Optional[dict[str, Any]]:
+        target = str(dataset).upper()
+        for source_spec in cls.SOLAR_DATA_PRODUCTS.values():
+            for value in source_spec.values():
+                if not isinstance(value, tuple):
+                    continue
+                for product in value:
+                    if str(product.get("dataset", "")).upper() == target:
+                        return product
+        return None
+
+    @classmethod
+    def _hapi_info(cls, dataset: str) -> dict[str, Any]:
+        import requests
+
+        response = requests.get(
+            "https://cdaweb.gsfc.nasa.gov/hapi/info",
+            params={"id": dataset},
+            timeout=90,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        status = payload.get("status", {})
+        if int(status.get("code", 1200)) != 1200:
+            raise RuntimeError(
+                status.get("message", f"CDAWeb has no metadata for {dataset}.")
+            )
+        return payload
+
+    @staticmethod
+    def _info_covers_interval(
+        info: dict[str, Any], start: datetime, end: datetime
+    ) -> bool:
+        try:
+            available_start = np.datetime64(
+                str(info["startDate"]).replace("Z", ""), "ns"
+            )
+            available_end = np.datetime64(
+                str(info["stopDate"]).replace("Z", ""), "ns"
+            )
+        except Exception:
+            return True
+        return bool(
+            available_start <= np.datetime64(start, "ns")
+            and available_end >= np.datetime64(end, "ns")
+        )
+
+    @classmethod
+    def _candidate_is_advertised(
+        cls,
+        product: dict[str, Any],
+        start: datetime,
+        end: datetime,
+        notes: list[str],
+    ) -> bool:
+        dataset = str(product["dataset"])
+        try:
+            info = cls._hapi_info(dataset)
+        except Exception as exc:
+            notes.append(
+                f"{dataset}: coverage metadata unavailable ({exc}); "
+                "checking the data endpoint directly"
+            )
+            return True
+        if cls._info_covers_interval(info, start, end):
+            return True
+        notes.append(f"{dataset}: does not cover the requested interval")
+        return False
+
+    @classmethod
+    def _payload_covers_interval(
+        cls,
+        payload: dict[str, Any],
+        start: datetime,
+        end: datetime,
+        cadence_seconds: int,
+    ) -> bool:
+        try:
+            times = cls._hapi_time(payload)
+        except Exception:
+            return False
+        if not len(times):
+            return False
+        tolerance = np.timedelta64(max(1, int(cadence_seconds * 2)), "s")
+        return bool(
+            np.min(times) <= np.datetime64(start, "ns") + tolerance
+            and np.max(times) >= np.datetime64(end, "ns") - tolerance
+        )
+
+    @classmethod
+    def _payload_has_required_data(
+        cls, payload: dict[str, Any], variables: list[str]
+    ) -> bool:
+        for variable in variables:
+            try:
+                values = cls._hapi_array(payload, variable)
+            except Exception:
+                return False
+            if values.ndim == 2:
+                if values.shape[1] < 3 or any(
+                    not np.any(np.isfinite(values[:, index]))
+                    for index in range(3)
+                ):
+                    return False
+            elif not np.any(np.isfinite(values)):
+                return False
+        return True
+
+    @classmethod
+    def _ordered_hapi_variables(
+        cls, dataset: str, variables: list[str]
+    ) -> list[str]:
+        """Follow each dataset's declared HAPI parameter order."""
+        unique = list(dict.fromkeys(variables))
+        try:
+            info = cls._hapi_info(dataset)
+            declared = [
+                str(parameter.get("name", ""))
+                for parameter in info.get("parameters", [])
+            ]
+            positions = {name: index for index, name in enumerate(declared)}
+            return sorted(unique, key=lambda name: positions.get(name, len(declared)))
+        except Exception:
+            return unique
+
+    @classmethod
+    def _fetch_best_hapi_product(
+        cls,
+        candidates: tuple[dict[str, Any], ...],
+        start: datetime,
+        end: datetime,
+        query_start: datetime,
+        query_end: datetime,
+        variable_keys: tuple[str, ...],
+    ) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+        notes: list[str] = []
+        failures: list[str] = []
+        for product in candidates:
+            dataset = str(product["dataset"])
+            if not cls._candidate_is_advertised(
+                product, start, end, notes
+            ):
+                continue
+            variables = [
+                str(product[key])
+                for key in variable_keys
+                if product.get(key)
+            ]
+            variables = cls._ordered_hapi_variables(dataset, variables)
+            try:
+                payload = cls._fetch_hapi(
+                    dataset, ",".join(dict.fromkeys(variables)),
+                    query_start, query_end,
+                )
+                if not cls._payload_covers_interval(
+                    payload, start, end, int(product["cadence_seconds"])
+                ):
+                    raise ValueError(
+                        "returned samples do not cover both interval boundaries"
+                    )
+                if not cls._payload_has_required_data(payload, variables[:2]):
+                    raise ValueError("required variables contain no finite data")
+            except Exception as exc:
+                failures.append(f"{dataset}: {exc}")
+                continue
+            if product["product_type"] != "definitive":
+                notes.append(
+                    f"using {dataset} ({product['product_type']}) fallback"
+                )
+            return product, payload, notes
+        detail = "; ".join(failures + notes)
+        raise RuntimeError(
+            "No compatible CDAWeb product covers the requested interval"
+            + (f": {detail}" if detail else ".")
+        )
+
+    @classmethod
+    def _cdf_product_metadata(cls, filename: Path) -> dict[str, Any]:
+        import cdflib
+
+        cdf = cdflib.CDF(str(filename))
+        attributes = cdf.globalattsget()
+        variables = cls._cdf_variables(cdf)
+        logical_source = cls._metadata_scalar(
+            attributes.get("Logical_source"), filename.stem
+        ).upper()
+        product = cls._known_product(logical_source)
+        return {
+            "dataset": logical_source,
+            "product_type": (
+                str(product["product_type"]) if product else "unknown"
+            ),
+            "coordinate_system": "GSE" if all(
+                any(
+                    alias.lower() == variable.lower()
+                    for alias in aliases
+                    for variable in variables
+                )
+                for aliases in (
+                    cls.OMNI_PARAMETERS["IMF Bx (GSE)"][0],
+                    cls.OMNI_PARAMETERS["IMF By (GSE)"][0],
+                    cls.OMNI_PARAMETERS["IMF Bz (GSE)"][0],
+                )
+            ) else "unknown",
+            "cadence": cls._metadata_scalar(
+                attributes.get("Time_resolution"), "unknown"
+            ),
+        }
+
+    @classmethod
+    def _read_omni_files(cls, files, start=None, end=None) -> dict[str, Any]:
+        metadata = [cls._cdf_product_metadata(Path(path)) for path in files]
+        if any(item["coordinate_system"] != "GSE" for item in metadata):
+            raise ValueError(
+                "OMNI CDF input does not contain actual BX_GSE, BY_GSE, and "
+                "BZ_GSE variables; GSM data will not be relabeled as GSE."
+            )
+        datasets = {item["dataset"] for item in metadata}
+        if len(datasets) != 1:
+            raise ValueError(
+                "OMNI CDF files from different CDAWeb products cannot be mixed."
+            )
+        data = super()._read_omni_files(files, start, end)
+        dataset = next(iter(datasets))
+        product = cls._known_product(dataset)
+        data.update(
+            {
+                "source": "OMNI",
+                "coordinate_system": "GSE",
+                "dataset": dataset,
+                "mfi_dataset": dataset,
+                "plasma_dataset": dataset,
+                "product_type": (
+                    str(product["product_type"]) if product else "unknown"
+                ),
+                "mfi_product_type": (
+                    str(product["product_type"]) if product else "unknown"
+                ),
+                "plasma_product_type": (
+                    str(product["product_type"]) if product else "unknown"
+                ),
+                "cadence": metadata[0]["cadence"],
+                "cache_schema_version": cls.SOLAR_CACHE_SCHEMA_VERSION,
+            }
+        )
+        return data
+
+    @staticmethod
+    def _data_covers_interval(
+        data: dict[str, Any], start: datetime, end: datetime, cadence: int
+    ) -> bool:
+        times = np.asarray(data.get("times", []), dtype="datetime64[ns]")
+        if not len(times):
+            return False
+        tolerance = np.timedelta64(max(1, int(cadence * 2)), "s")
+        return bool(
+            np.min(times) <= np.datetime64(start, "ns") + tolerance
+            and np.max(times) >= np.datetime64(end, "ns") - tolerance
+        )
+
+    def _download_omni_product(
+        self,
+        product: dict[str, Any],
+        start: datetime,
+        end: datetime,
+        folder: Path,
+    ) -> tuple[list[Path], dict[str, Any]]:
+        import requests
+
+        dataset = str(product["dataset"])
+        urls: dict[str, dict[str, Any]] = {}
+        for query_start, query_end in self._omni_api_intervals(start, end):
+            interval = (
+                f"{query_start:%Y%m%dT%H%M%SZ},"
+                f"{query_end:%Y%m%dT%H%M%SZ}"
+            )
+            response = requests.get(
+                f"{self.OMNI_API_ROOT}/{dataset}/orig_data/{interval}/",
+                headers={"Accept": "application/json"}, timeout=90,
+            )
+            response.raise_for_status()
+            descriptions = response.json().get("FileDescription", [])
+            if isinstance(descriptions, dict):
+                descriptions = [descriptions]
+            for description in descriptions:
+                url = str(description.get("Name", "")).strip()
+                if url.lower().endswith(".cdf"):
+                    urls[url] = description
+        if not urls:
+            raise RuntimeError(f"{dataset} returned no CDF files.")
+
+        files: list[Path] = []
+        for url in sorted(urls):
+            parsed = Path(urllib.parse.urlparse(url).path)
+            year = next(
+                (part for part in parsed.parts if len(part) == 4 and part.isdigit()),
+                str(start.year),
+            )
+            target = (
+                folder / str(product["cache_subfolder"]) / year / parsed.name
+            )
+            target.parent.mkdir(parents=True, exist_ok=True)
+            expected = int(urls[url].get("Length", 0) or 0)
+            if (
+                not target.exists()
+                or target.stat().st_size == 0
+                or (expected and target.stat().st_size != expected)
+            ):
+                response = requests.get(url, timeout=240)
+                response.raise_for_status()
+                target.write_bytes(response.content)
+            files.append(target)
+        data = self._read_omni_files(files, start, end)
+        if data.get("dataset") != dataset:
+            raise ValueError(
+                f"CDAWeb returned {data.get('dataset')} while {dataset} was requested."
+            )
+        if not self._data_covers_interval(
+            data, start, end, int(product["cadence_seconds"])
+        ):
+            raise ValueError(
+                f"{dataset} does not completely cover the requested interval."
+            )
+        return files, data
+
+    def _download_omni_sync(
+        self, start: datetime, end: datetime, folder: Path, resolution: str
+    ) -> tuple[list[Path], dict[str, Any]]:
+        candidates = self.SOLAR_DATA_PRODUCTS["OMNI"][resolution]
+        notes: list[str] = []
+        failures: list[str] = []
+        for candidate_index, product in enumerate(candidates):
+            if not self._candidate_is_advertised(product, start, end, notes):
+                continue
+            try:
+                files, data = self._download_omni_product(
+                    product, start, end, folder
+                )
+            except Exception as exc:
+                failures.append(f"{product['dataset']}: {exc}")
+                continue
+            if candidate_index:
+                notes.append(
+                    f"preferred OMNI product unavailable; using definitive "
+                    f"fallback {product['dataset']}"
+                )
+            data["selection_notes"] = tuple(notes)
+            return files, data
+        detail = "; ".join(failures + notes)
+        raise RuntimeError(
+            "No OMNI CDAWeb product covers the requested interval"
+            + (f": {detail}" if detail else ".")
+        )
+
+    @classmethod
+    def _raw_spacecraft_data(
+        cls,
+        source: str,
+        spec: dict[str, Any],
+        mfi: dict[str, Any],
+        plasma: dict[str, Any],
+        start: datetime,
+        end: datetime,
+        cadence_s: int,
+    ) -> dict[str, Any]:
+        """Resample actual GSE vectors without reading or relabeling GSM."""
+        mfi_times = cls._hapi_time(mfi)
+        plasma_times = cls._hapi_time(plasma)
+        gse = cls._hapi_array(mfi, str(spec["mfi_gse"]))
+        if gse.ndim != 2 or gse.shape[1] < 3:
+            raise ValueError("CDAWeb did not return a three-component GSE field.")
+        density_native = cls._hapi_array(plasma, str(spec["density"]))
+        speed_raw = cls._hapi_array(plasma, str(spec["speed"]))
+        speed_native = (
+            np.linalg.norm(speed_raw[:, :3], axis=1)
+            if speed_raw.ndim == 2 else speed_raw
+        )
+        output_times = np.arange(
+            np.datetime64(start, "s"),
+            np.datetime64(end, "s") + np.timedelta64(cadence_s, "s"),
+            np.timedelta64(cadence_s, "s"),
+        ).astype("datetime64[ns]")
+        result: dict[str, Any] = {
+            "times": output_times,
+            "source": source,
+            "coordinate_system": "GSE",
+            "propagation": "None; unshifted spacecraft observation timestamps",
+            "Propagation time": np.full(len(output_times), np.nan),
+            "IMF Bx (GSE)": cls._interpolate(
+                mfi_times, gse[:, 0], output_times
+            ),
+            "IMF By (GSE)": cls._interpolate(
+                mfi_times, gse[:, 1], output_times
+            ),
+            "IMF Bz (GSE)": cls._interpolate(
+                mfi_times, gse[:, 2], output_times
+            ),
+            "Solar-wind speed": cls._interpolate(
+                plasma_times, speed_native, output_times
+            ),
+            "Proton density": cls._interpolate(
+                plasma_times, density_native, output_times
+            ),
+        }
+        pressure_name = spec.get("pressure")
+        if pressure_name:
+            try:
+                pressure_native = cls._hapi_array(plasma, str(pressure_name))
+                result["Dynamic pressure"] = cls._interpolate(
+                    plasma_times, pressure_native, output_times
+                )
+            except Exception:
+                pressure_name = None
+        if not pressure_name:
+            result["Dynamic pressure"] = (
+                1.67262192369e-6
+                * result["Proton density"]
+                * result["Solar-wind speed"] ** 2
+            )
+        return result
+
+    @classmethod
+    def _spacecraft_product_type(
+        cls, mfi_product: dict[str, Any], plasma_product: dict[str, Any]
+    ) -> str:
+        kinds = {
+            str(mfi_product["product_type"]),
+            str(plasma_product["product_type"]),
+        }
+        return next(iter(kinds)) if len(kinds) == 1 else "mixed"
+
+    @classmethod
+    def _save_raw_spacecraft_npz(
+        cls, target: Path, data: dict[str, Any]
+    ) -> None:
+        np.savez_compressed(
+            target,
+            times=np.asarray(data["times"], dtype="datetime64[ns]").astype(
+                np.int64
+            ),
+            bx_gse=data["IMF Bx (GSE)"],
+            by_gse=data["IMF By (GSE)"],
+            bz_gse=data["IMF Bz (GSE)"],
+            speed=data["Solar-wind speed"],
+            density=data["Proton density"],
+            pressure=data["Dynamic pressure"],
+            propagation_seconds=data.get(
+                "Propagation time", np.full(len(data["times"]), np.nan)
+            ),
+            source=np.asarray(data["source"]),
+            propagation=np.asarray(data["propagation"]),
+            timestamp_mode=np.asarray("raw_observation_time"),
+            cache_schema_version=np.asarray(cls.SOLAR_CACHE_SCHEMA_VERSION),
+            coordinate_system=np.asarray("GSE"),
+            mfi_dataset=np.asarray(data["mfi_dataset"]),
+            plasma_dataset=np.asarray(data["plasma_dataset"]),
+            mfi_product_type=np.asarray(data["mfi_product_type"]),
+            plasma_product_type=np.asarray(data["plasma_product_type"]),
+            product_type=np.asarray(data["product_type"]),
+            cadence_seconds=np.asarray(int(data["cadence_seconds"])),
+            resolution=np.asarray(data["resolution"]),
+        )
+
+    @classmethod
+    def _read_propagated_npz(
+        cls, filename: Path, start: datetime, end: datetime
+    ) -> dict[str, Any]:
+        with np.load(filename, allow_pickle=False) as product:
+            required_metadata = {
+                "cache_schema_version",
+                "coordinate_system",
+                "mfi_dataset",
+                "plasma_dataset",
+                "mfi_product_type",
+                "plasma_product_type",
+                "cadence_seconds",
+                "resolution",
+            }
+            required_values = {
+                "times", "bx_gse", "by_gse", "bz_gse",
+                "speed", "density", "pressure", "source",
+            }
+            missing = (required_metadata | required_values) - set(product.files)
+            if missing:
+                raise ValueError(
+                    f"{filename.name} lacks v15 GSE/product metadata "
+                    f"({', '.join(sorted(missing))}). It will not be treated "
+                    "as a GSE cache."
+                )
+            schema = int(np.asarray(product["cache_schema_version"]).item())
+            coordinate = cls._metadata_scalar(product["coordinate_system"])
+            if schema < cls.SOLAR_CACHE_SCHEMA_VERSION or coordinate != "GSE":
+                raise ValueError(
+                    f"{filename.name} is not a compatible v15 GSE cache."
+                )
+            times = np.asarray(product["times"], dtype=np.int64).astype(
+                "datetime64[ns]"
+            )
+            mask = (
+                (times >= np.datetime64(start, "ns"))
+                & (times <= np.datetime64(end, "ns"))
+            )
+            if not np.any(mask):
+                raise ValueError(
+                    f"{filename.name} has no samples in the requested interval."
+                )
+            delay = (
+                np.asarray(product["propagation_seconds"], dtype=float)[mask]
+                if "propagation_seconds" in product.files
+                else np.full(np.count_nonzero(mask), np.nan)
+            )
+            mfi_type = cls._metadata_scalar(product["mfi_product_type"])
+            plasma_type = cls._metadata_scalar(product["plasma_product_type"])
+            return {
+                "times": times[mask],
+                "IMF Bx (GSE)": np.asarray(product["bx_gse"])[mask],
+                "IMF By (GSE)": np.asarray(product["by_gse"])[mask],
+                "IMF Bz (GSE)": np.asarray(product["bz_gse"])[mask],
+                "Solar-wind speed": np.asarray(product["speed"])[mask],
+                "Proton density": np.asarray(product["density"])[mask],
+                "Dynamic pressure": np.asarray(product["pressure"])[mask],
+                "Propagation time": delay,
+                "source": cls._canonical_source(
+                    cls._metadata_scalar(product["source"])
+                ),
+                "propagation": cls._metadata_scalar(
+                    product.get("propagation", "")
+                ),
+                "coordinate_system": "GSE",
+                "mfi_dataset": cls._metadata_scalar(product["mfi_dataset"]),
+                "plasma_dataset": cls._metadata_scalar(
+                    product["plasma_dataset"]
+                ),
+                "mfi_product_type": mfi_type,
+                "plasma_product_type": plasma_type,
+                "product_type": (
+                    mfi_type if mfi_type == plasma_type else "mixed"
+                ),
+                "cadence_seconds": int(
+                    np.asarray(product["cadence_seconds"]).item()
+                ),
+                "resolution": cls._metadata_scalar(product["resolution"]),
+                "cache_schema_version": schema,
+            }
+
+    @classmethod
+    def _read_propagated_files(
+        cls, files: list[Path], start: datetime, end: datetime
+    ) -> dict[str, Any]:
+        parts = [cls._read_propagated_npz(path, start, end) for path in files]
+        identity_keys = (
+            "source", "coordinate_system", "mfi_dataset", "plasma_dataset",
+            "mfi_product_type", "plasma_product_type", "resolution",
+        )
+        for key in identity_keys:
+            if len({str(part[key]) for part in parts}) != 1:
+                raise ValueError(
+                    f"Cached spacecraft files with different {key} values "
+                    "cannot be merged."
+                )
+        times = np.concatenate([np.asarray(part["times"]) for part in parts])
+        order = np.argsort(times)
+        ordered_times = times[order]
+        unique = np.concatenate(
+            ([True], np.diff(ordered_times.astype(np.int64)) > 0)
+        )
+        result = {
+            key: parts[0][key]
+            for key in identity_keys
+        }
+        result.update(
+            {
+                "times": ordered_times[unique],
+                "product_type": parts[0]["product_type"],
+                "cadence_seconds": parts[0]["cadence_seconds"],
+                "cache_schema_version": cls.SOLAR_CACHE_SCHEMA_VERSION,
+                "propagation": parts[0].get("propagation", ""),
+            }
+        )
+        for key in tuple(cls.OMNI_PARAMETERS) + ("Propagation time",):
+            values = np.concatenate(
+                [np.asarray(part[key]) for part in parts]
+            )[order]
+            result[key] = values[unique]
+        return result
+
+    def _download_spacecraft_sync(
+        self,
+        source: str,
+        start: datetime,
+        end: datetime,
+        folder: Path,
+        resolution: str,
+    ) -> tuple[list[Path], dict[str, Any]]:
+        source_spec = self.SOLAR_DATA_PRODUCTS[source]
+        query_start = start - timedelta(hours=1)
+        query_end = end + timedelta(hours=1)
+        mfi_product, mfi, mfi_notes = self._fetch_best_hapi_product(
+            source_spec["mfi"], start, end, query_start, query_end,
+            ("gse_vector",),
+        )
+        plasma_product, plasma, plasma_notes = self._fetch_best_hapi_product(
+            source_spec["plasma"], start, end, query_start, query_end,
+            ("speed", "density", "pressure"),
+        )
+        processing_spec = {
+            "mfi_gse": mfi_product["gse_vector"],
+            "speed": plasma_product["speed"],
+            "density": plasma_product["density"],
+            "pressure": plasma_product.get("pressure"),
+        }
+        data = self._raw_spacecraft_data(
+            source, processing_spec, mfi, plasma, start, end,
+            self.RESOLUTION_SECONDS[resolution],
+        )
+        data.update(
+            {
+                "mfi_dataset": mfi_product["dataset"],
+                "plasma_dataset": plasma_product["dataset"],
+                "mfi_product_type": mfi_product["product_type"],
+                "plasma_product_type": plasma_product["product_type"],
+                "product_type": self._spacecraft_product_type(
+                    mfi_product, plasma_product
+                ),
+                "cadence_seconds": self.RESOLUTION_SECONDS[resolution],
+                "resolution": resolution,
+                "cache_schema_version": self.SOLAR_CACHE_SCHEMA_VERSION,
+                "selection_notes": tuple(mfi_notes + plasma_notes),
+            }
+        )
+        token = str(source_spec["token"])
+        target_dir = (
+            folder / token / resolution.replace(" ", "_") / f"{start:%Y}"
+        )
+        target_dir.mkdir(parents=True, exist_ok=True)
+        dataset_token = (
+            f"{mfi_product['dataset']}_{plasma_product['dataset']}"
+            .lower().replace("@", "-")
+        )
+        target = target_dir / (
+            f"{token}_gse_{dataset_token}_{resolution.replace(' ', '')}_"
+            f"{start:%Y%m%dT%H%M%S}_{end:%Y%m%dT%H%M%S}.npz"
+        )
+        self._save_raw_spacecraft_npz(target, data)
+        return [target], data
+
+    @classmethod
+    def _planned_product(
+        cls,
+        candidates: tuple[dict[str, Any], ...],
+        start: datetime,
+        end: datetime,
+    ) -> Optional[dict[str, Any]]:
+        notes: list[str] = []
+        for product in candidates:
+            if cls._candidate_is_advertised(product, start, end, notes):
+                return product
+        return None
+
+    @classmethod
+    def _spacecraft_cache_metadata(
+        cls, filename: Path
+    ) -> Optional[dict[str, Any]]:
+        try:
+            with np.load(filename, allow_pickle=False) as product:
+                required = {
+                    "cache_schema_version", "coordinate_system", "source",
+                    "mfi_dataset", "plasma_dataset", "times", "cadence_seconds",
+                    "bx_gse", "by_gse", "bz_gse",
+                }
+                if not required.issubset(product.files):
+                    return None
+                schema = int(np.asarray(product["cache_schema_version"]).item())
+                coordinate = cls._metadata_scalar(product["coordinate_system"])
+                times = np.asarray(product["times"], dtype=np.int64).astype(
+                    "datetime64[ns]"
+                )
+                if (
+                    schema < cls.SOLAR_CACHE_SCHEMA_VERSION
+                    or coordinate != "GSE"
+                    or not len(times)
+                ):
+                    return None
+                return {
+                    "source": cls._canonical_source(
+                        cls._metadata_scalar(product["source"])
+                    ),
+                    "mfi_dataset": cls._metadata_scalar(
+                        product["mfi_dataset"]
+                    ),
+                    "plasma_dataset": cls._metadata_scalar(
+                        product["plasma_dataset"]
+                    ),
+                    "start": np.min(times),
+                    "end": np.max(times),
+                    "cadence_seconds": int(
+                        np.asarray(product["cadence_seconds"]).item()
+                    ),
+                }
+        except Exception:
+            return None
+
+    def _cached_source_data(
+        self,
+        source: str,
+        start: datetime,
+        end: datetime,
+        folder: Path,
+        resolution: str,
+    ) -> Optional[tuple[list[Path], dict[str, Any]]]:
+        """Load only the highest-priority compatible product for this interval."""
+        cadence = self.RESOLUTION_SECONDS[resolution]
+        if source == "OMNI":
+            product = self._planned_product(
+                self.SOLAR_DATA_PRODUCTS["OMNI"][resolution], start, end
+            )
+            if product is None:
+                return None
+            search_root = folder / str(product["cache_subfolder"])
+            if not search_root.is_dir() and folder.name == str(
+                product["cache_subfolder"]
+            ):
+                search_root = folder
+            if not search_root.is_dir():
+                return None
+            records: list[tuple[Path, np.datetime64, np.datetime64]] = []
+            for path in search_root.rglob("*.cdf"):
+                try:
+                    metadata = self._cdf_product_metadata(path)
+                except Exception:
+                    continue
+                if metadata["dataset"] != product["dataset"]:
+                    continue
+                bounds = self._cdf_time_bounds(path)
+                if bounds is not None:
+                    records.append((path.resolve(), bounds[0], bounds[1]))
+            files = self._covering_files(records, start, end, cadence)
+            if not files:
+                return None
+            try:
+                data = self._read_omni_files(files, start, end)
+            except Exception:
+                return None
+            if not self._data_covers_interval(data, start, end, cadence):
+                return None
+            data["selection_notes"] = ("loaded compatible local cache",)
+            return files, data
+
+        source_spec = self.SOLAR_DATA_PRODUCTS[source]
+        mfi_product = self._planned_product(
+            source_spec["mfi"], start, end
+        )
+        plasma_product = self._planned_product(
+            source_spec["plasma"], start, end
+        )
+        if mfi_product is None or plasma_product is None:
+            return None
+        search_root = (
+            folder / str(source_spec["token"])
+            / resolution.replace(" ", "_")
+        )
+        if not search_root.is_dir():
+            return None
+        records = []
+        for path in search_root.rglob("*.npz"):
+            metadata = self._spacecraft_cache_metadata(path)
+            if metadata is None:
+                continue
+            if (
+                metadata["source"] != source
+                or metadata["mfi_dataset"] != mfi_product["dataset"]
+                or metadata["plasma_dataset"] != plasma_product["dataset"]
+                or metadata["cadence_seconds"] != cadence
+            ):
+                continue
+            records.append(
+                (path.resolve(), metadata["start"], metadata["end"])
+            )
+        files = self._covering_files(records, start, end, cadence)
+        if not files:
+            return None
+        try:
+            data = self._read_propagated_files(files, start, end)
+        except Exception:
+            return None
+        if not self._data_covers_interval(data, start, end, cadence):
+            return None
+        data["selection_notes"] = ("loaded compatible local cache",)
+        return files, data
+
+    @staticmethod
+    def _product_type_text(value: str) -> str:
+        return {
+            "definitive": "definitive",
+            "key_parameters": "Key Parameters",
+            "operational": "operational",
+            "mixed": "mixed definitive/Key Parameters",
+        }.get(str(value), str(value))
+
+    def _solar_data_status(self, source: str, data: dict[str, Any]) -> str:
+        short = self.SOURCE_STYLES[source]["short"]
+        samples = len(data.get("times", []))
+        coordinate = data.get("coordinate_system", "unknown coordinates")
+        mfi_dataset = str(data.get("mfi_dataset", data.get("dataset", "unknown")))
+        plasma_dataset = str(
+            data.get("plasma_dataset", data.get("dataset", "unknown"))
+        )
+        mfi_type = self._product_type_text(
+            str(data.get("mfi_product_type", data.get("product_type", "unknown")))
+        )
+        plasma_type = self._product_type_text(
+            str(data.get("plasma_product_type", data.get("product_type", "unknown")))
+        )
+        if mfi_dataset == plasma_dataset and mfi_type == plasma_type:
+            product_text = f"{mfi_type} {mfi_dataset}"
+        else:
+            product_text = (
+                f"magnetic {mfi_type} {mfi_dataset}; "
+                f"plasma {plasma_type} {plasma_dataset}"
+            )
+        return f"{short}: {product_text}, {coordinate} ({samples:,} samples)"
+
+    def _finish_solar_load(
+        self,
+        files_by_source: dict[str, list[Path]],
+        data_by_source: dict[str, dict[str, Any]],
+        verb: str,
+    ) -> None:
+        super()._finish_solar_load(files_by_source, data_by_source, verb)
+        summaries = [
+            self._solar_data_status(source, data_by_source[source])
+            for source in data_by_source
+        ]
+        fallback_notes = [
+            note
+            for data in data_by_source.values()
+            for note in data.get("selection_notes", ())
+            if "fallback" in str(note) or "does not cover" in str(note)
+        ]
+        suffix = (
+            " Fallback: " + "; ".join(dict.fromkeys(map(str, fallback_notes)))
+            if fallback_notes else ""
+        )
+        self._omni_status_var.set(
+            f"{verb}: " + " | ".join(summaries) + "." + suffix
+        )
+
+    # ------------------------------------------------------------------
+    # Explicit solar-wind parameters and the solar-window layout
+    # ------------------------------------------------------------------
+
+    def _new_omni_control_variables(self) -> dict[str, Any]:
+        variables = super()._new_omni_control_variables()
+        variables["Timeshift"] = viewer.tk.BooleanVar(value=False)
+        return variables
+
+    @staticmethod
+    def _solar_group_for_parameter(name: str) -> str:
+        if name.startswith("IMF "):
+            return "magnetic"
+        if name in {"Solar-wind speed", "Proton density"}:
+            return "plasma"
+        if name == "Dynamic pressure":
+            return "pressure"
+        return "propagation"
+
+    def _selected_omni_groups(
+        self, selected_names: Optional[list[str]] = None
+    ) -> list[tuple[str, list[str]]]:
+        """Return only explicitly checked panels, including Timeshift."""
+        selected = list(
+            self._selected_omni_parameters()
+            if selected_names is None
+            else selected_names
+        )
+        timeshift_selected = "Timeshift" in selected
+        regular = [name for name in selected if name != "Timeshift"]
+        # Every selected physical quantity owns a y-axis.  In particular,
+        # speed and density are never combined with twinx().
+        groups = [
+            (self._solar_group_for_parameter(name), [name])
+            for name in regular
+        ]
+        if timeshift_selected:
+            groups.append(("propagation", ["Propagation time"]))
+        return groups
+
+    def _draw_omni_group(
+        self, axis, group: str, names: list[str]
+    ) -> list[Any]:
+        if group == "propagation":
+            axes = super()._draw_omni_group(axis, group, names)
+            parameter = "Timeshift"
+            axis.set_ylabel("Timeshift (s)")
+            axis.set_title("Timeshift", fontsize=10)
+            if axis.get_lines():
+                for line in axis.get_lines():
+                    line.set_label("OMNI")
+                axis.legend(loc="upper right", fontsize=8)
+            for current in axes:
+                current._exploremag_solar_parameter = parameter
+            return axes
+
+        parameter = names[0]
+        active = self._active_solar_data()
+        if not active and not self._solar_source_vars and self.omni_data:
+            source = self._canonical_source(
+                self.omni_data.get("source", "OMNI")
+            )
+            active = [(source, self.omni_data)]
+        axis.grid(True, alpha=0.25)
+        plotted = 0
+        for source, data in active:
+            if parameter not in data:
+                continue
+            values = np.asarray(data[parameter], dtype=float)
+            if not np.any(np.isfinite(values)):
+                continue
+            style = self.SOURCE_STYLES[source]
+            times = self._source_plot_times(source, data)
+            axis.plot(
+                times,
+                values,
+                color=self.SOLAR_COLORS[parameter],
+                linestyle=style["linestyle"],
+                alpha=style["alpha"],
+                linewidth=1.0,
+                label=self._solar_source_label(source, parameter),
+            )
+            plotted += 1
+        axis.set_ylabel(self.SOLAR_YLABELS[parameter])
+        axis.set_title(self.SOLAR_PARAMETER_LABELS[parameter], fontsize=10)
+        if plotted:
+            axis.legend(
+                loc="upper right", ncol=min(3, plotted), fontsize=8
+            )
+        else:
+            axis.text(
+                0.5,
+                0.5,
+                "Selected parameter is unavailable",
+                transform=axis.transAxes,
+                ha="center",
+                va="center",
+                fontsize=9,
+            )
+        axis._exploremag_solar_parameter = parameter
+        return [axis]
+
+    def _solar_source_label(self, source: str, parameter: str) -> str:
+        """Return source-only solar legend text, with IMF coordinates."""
+        label = self.SOURCE_STYLES[source]["short"]
+        if parameter.startswith("IMF "):
+            data = self.solar_wind_data.get(source, {})
+            coordinate = str(
+                data.get(
+                    "coordinate_system",
+                    "GSE" if "(GSE)" in parameter else "unknown",
+                )
+            )
+            return f"{label}_{coordinate}"
+        return label
+
+    @staticmethod
+    def _rename_solar_wind_widgets(widget) -> None:
+        stack = [widget]
+        while stack:
+            current = stack.pop()
+            try:
+                text = str(current.cget("text"))
+                replacement = text.replace("Solar-wind", "Solar wind").replace(
+                    "solar-wind", "solar wind"
+                )
+                if replacement != text:
+                    current.configure(text=replacement)
+            except Exception:
+                pass
+            try:
+                stack.extend(current.winfo_children())
+            except Exception:
+                pass
+
+    def open_solar_wind_window(self) -> None:
+        existed = bool(
+            self.solar_wind_window is not None
+            and self.solar_wind_window.winfo_exists()
+        )
+        super().open_solar_wind_window()
+        window = self.solar_wind_window
+        if window is None:
+            return
+        self._rename_solar_wind_widgets(window)
+        if existed:
+            return
+
+        # Compact the inherited time row without replacing any widget or Tk
+        # variable.  The format hint belongs beside the final entry rather
+        # than in a second row of its own.
+        time_frame = self._find_label_frame(window, "Time interval (UTC)")
+        if time_frame is not None:
+            time_frame.configure(padding=(6, 4))
+            time_frame.pack_configure(padx=6, pady=(6, 2))
+            for child in time_frame.winfo_children():
+                grid = child.grid_info()
+                if grid:
+                    child.grid_configure(pady=0)
+                try:
+                    if str(child.cget("text")) == (
+                        "Format: YYYY-MM-DD, HH:MM[:SS]"
+                    ):
+                        child.grid_configure(
+                            row=0,
+                            column=8,
+                            columnspan=1,
+                            sticky="w",
+                            padx=(8, 0),
+                            pady=0,
+                        )
+                except Exception:
+                    pass
+            for column in range(9):
+                time_frame.columnconfigure(column, weight=0)
+
+        folder_frame = self._find_label_frame(window, "Local OMNI folder")
+        if folder_frame is not None:
+            folder_frame.configure(padding=(6, 4))
+            folder_frame.pack_configure(padx=6, pady=2)
+            # The inherited path entry occupies column 0 and remains the only
+            # horizontally expanding control in this row.
+            folder_frame.columnconfigure(0, weight=1)
+
+        actions = self._find_action_frame(window)
+        if actions is not None:
+            actions.configure(padding=(6, 2))
+            actions.pack_configure(padx=0, pady=0)
+
+        choices = self._find_label_frame(window, "Solar wind subplots")
+        if choices is not None:
+            choices.configure(padding=(6, 4))
+            choices.pack_configure(padx=6, pady=2)
+            checks = [
+                child
+                for child in choices.winfo_children()
+                if str(child.winfo_class()) == "TCheckbutton"
+            ]
+            for column, check in enumerate(checks):
+                check.grid_configure(
+                    row=0, column=column, sticky="w", padx=(0, 10), pady=1
+                )
+                try:
+                    check.configure(
+                        text=str(check.cget("text")).replace(
+                            "Solar-wind", "Solar wind"
+                        )
+                    )
+                except Exception:
+                    pass
+
+            timeshift = viewer.tk.BooleanVar(value=False)
+            self._omni_parameter_vars["Timeshift"] = timeshift
+            viewer.ttk.Checkbutton(
+                choices,
+                text="Timeshift",
+                variable=timeshift,
+                command=self._refresh_solar_wind_preview,
+            ).grid(
+                row=0,
+                column=len(checks),
+                sticky="w",
+                padx=(0, 10),
+                pady=1,
+            )
+            for child in choices.winfo_children():
+                try:
+                    if str(child.cget("text")) == "Place selected subplots":
+                        child.grid_configure(
+                            row=1,
+                            column=0,
+                            columnspan=2,
+                            rowspan=1,
+                            sticky="nw",
+                            padx=0,
+                            pady=(4, 0),
+                        )
+                except Exception:
+                    pass
+            for column in range(len(checks) + 1):
+                choices.columnconfigure(column, weight=0)
+
+        self._solar_tick_variables = (
+            viewer.tk.StringVar(value="30"),
+            viewer.tk.StringVar(value="10"),
+        )
+        if choices is not None:
+            tick_frame = viewer.ttk.LabelFrame(
+                choices,
+                text="X-axis tick intervals",
+                padding=(6, 3),
+            )
+            tick_frame.grid(
+                row=1,
+                column=2,
+                columnspan=max(1, len(checks) - 1),
+                sticky="nw",
+                padx=(12, 0),
+                pady=(4, 0),
+            )
+            self._populate_tick_controls(
+                tick_frame,
+                self._solar_tick_variables,
+                lambda: self._apply_preview_tick_intervals(show_errors=True),
+            )
+
+        status_label = None
+        for child in window.winfo_children():
+            try:
+                if str(child.cget("textvariable")) == str(self._omni_status_var):
+                    status_label = child
+                    break
+            except Exception:
+                pass
+        if status_label is not None:
+            status_label.configure(padding=(6, 2), wraplength=0, anchor="w")
+            status_label.pack_configure(padx=0, pady=0)
+        if self._omni_preview_frame is not None:
+            self._omni_preview_frame.configure(padding=3)
+            self._omni_preview_frame.pack_configure(
+                padx=6, pady=(0, 6), expand=True
+            )
+        self._refresh_solar_wind_preview()
+
+    def _refresh_solar_wind_preview(self) -> None:
+        super()._refresh_solar_wind_preview()
+        self._apply_preview_tick_intervals(show_errors=False)
+        if self._omni_preview_canvas is not None:
+            self._align_utc_date_axes(self._omni_preview_canvas.figure)
+            self._omni_preview_canvas.draw_idle()
+
+    # ------------------------------------------------------------------
+    # Reusable major/minor time tick controls
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_tick_intervals(variables: tuple[Any, Any]) -> tuple[int, int]:
+        try:
+            major = int(variables[0].get().strip())
+            minor = int(variables[1].get().strip())
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Major and minor tick intervals must be whole minutes.") from exc
+        if major <= 0 or minor <= 0:
+            raise ValueError("Major and minor tick intervals must be positive.")
+        return major, minor
+
+    @staticmethod
+    def _utc_clock_locator(minutes: int):
+        """Return a UTC locator whose phase never depends on view limits."""
+        if minutes <= 60 and 60 % minutes == 0:
+            return mdates.MinuteLocator(
+                byminute=tuple(range(0, 60, minutes)),
+                interval=1, tz=timezone.utc,
+            )
+        if minutes % 60 == 0 and 1440 % minutes == 0:
+            hours = minutes // 60
+            return mdates.HourLocator(
+                byhour=tuple(range(0, 24, hours)),
+                interval=1, tz=timezone.utc,
+            )
+        return _UTCMinuteLocator(minutes)
+
+    def _apply_tick_intervals(
+        self,
+        figure,
+        axes: list[Any],
+        variables: tuple[Any, Any],
+        *,
+        show_errors: bool = False,
+    ) -> bool:
+        try:
+            major, minor = self._parse_tick_intervals(variables)
+        except ValueError as exc:
+            if show_errors:
+                viewer.messagebox.showerror("X-axis tick intervals", str(exc))
+            return False
+        valid_axes = {axis for axis in axes if axis in figure.axes}
+        for axis in tuple(valid_axes):
+            valid_axes.update(
+                sibling for sibling in axis.get_shared_x_axes().get_siblings(axis)
+                if sibling in figure.axes
+            )
+        for axis in valid_axes:
+            axis.xaxis.set_major_locator(self._utc_clock_locator(major))
+            axis.xaxis.set_major_formatter(
+                mdates.DateFormatter("%H:%M", tz=timezone.utc)
+            )
+            axis.xaxis.set_minor_locator(self._utc_clock_locator(minor))
+            axis.tick_params(axis="x", which="minor", labelbottom=False)
+        figure._exploremag_tick_variables = variables
+        canvas = getattr(figure, "canvas", None)
+        if canvas is not None:
+            canvas.draw_idle()
+        return True
+
+    def _populate_tick_controls(
+        self,
+        frame,
+        variables: tuple[Any, Any],
+        callback,
+    ) -> None:
+        ttk = viewer.ttk
+        ttk.Label(frame, text="Major X ticks (min)").pack(side=viewer.tk.LEFT)
+        major_entry = ttk.Entry(frame, textvariable=variables[0], width=5)
+        major_entry.pack(side=viewer.tk.LEFT, padx=(4, 12))
+        ttk.Label(frame, text="Minor X ticks (min)").pack(side=viewer.tk.LEFT)
+        minor_entry = ttk.Entry(frame, textvariable=variables[1], width=5)
+        minor_entry.pack(side=viewer.tk.LEFT, padx=(4, 8))
+        ttk.Button(frame, text="Apply ticks", command=callback).pack(
+            side=viewer.tk.LEFT
+        )
+        major_entry.bind("<Return>", lambda _event: callback())
+        minor_entry.bind("<Return>", lambda _event: callback())
+
+    def _add_tick_interval_controls(
+        self,
+        window,
+        figure,
+        axes: list[Any],
+        *,
+        variables: Optional[tuple[Any, Any]] = None,
+        before=None,
+    ) -> tuple[Any, Any]:
+        existing = getattr(window, "_exploremag_tick_variables", None)
+        if existing is not None:
+            return existing
+        if variables is None:
+            variables = (
+                viewer.tk.StringVar(value="30"),
+                viewer.tk.StringVar(value="10"),
+            )
+        frame = viewer.ttk.LabelFrame(
+            window, text="X-axis tick intervals", padding=(6, 3)
+        )
+        pack_options: dict[str, Any] = {
+            "fill": viewer.tk.X,
+            "padx": 5,
+            "pady": (0, 5),
+        }
+        if before is not None:
+            pack_options["before"] = before
+        frame.pack(**pack_options)
+        callback = lambda: self._apply_tick_intervals(
+            figure, self._time_series_axes(figure) or axes, variables,
+            show_errors=True,
+        )
+        self._populate_tick_controls(frame, variables, callback)
+        window._exploremag_tick_variables = variables
+        figure._exploremag_tick_variables = variables
+        self._apply_tick_intervals(figure, axes, variables)
+        return variables
+
+    def _apply_preview_tick_intervals(self, *, show_errors: bool) -> None:
+        canvas = self._omni_preview_canvas
+        variables = self._solar_tick_variables
+        if canvas is None or variables is None:
+            return
+        axes = [
+            axis
+            for axis in canvas.figure.axes
+            if axis.yaxis.get_label_position() == "left"
+        ]
+        self._apply_tick_intervals(
+            canvas.figure, axes, variables, show_errors=show_errors
+        )
+
+    def _apply_figure_omni(self, figure, redraw: bool = True) -> list[Any]:
+        config = getattr(figure, "_exploremag_omni_config", None) or {}
+        previous = self._explicit_solar_parameters
+        self._explicit_solar_parameters = bool(
+            config.get("explicit_solar_parameters", False)
+        )
+        try:
+            axes = super()._apply_figure_omni(figure, redraw=redraw)
+        finally:
+            self._explicit_solar_parameters = previous
+        variables = getattr(figure, "_exploremag_tick_variables", None)
+        if variables is not None:
+            self._apply_tick_intervals(
+                figure, self._time_series_axes(figure), variables
+            )
+        self._align_utc_date_axes(figure)
+        self._apply_manual_solar_limits(figure)
+        return axes
+
+    def _new_figure_window(
+        self, title, figure, default_filename, *args, **kwargs
+    ) -> None:
+        base_axes = list(
+            kwargs.get("cursor_axes")
+            or (args[1] if len(args) >= 2 else [])
+            or self._time_series_axes(figure)
+        )
+        super()._new_figure_window(
+            title, figure, default_filename, *args, **kwargs
+        )
+        self._align_time_series_ticks(figure)
+        if self._plot_windows:
+            self._install_map_window_toggle(self._plot_windows[-1], figure)
+        lower_title = str(title).strip().lower()
+        supported = (
+            "wavelet scalogram" in lower_title
+            or "pi pulsation" in lower_title
+            or "pc pulsation" in lower_title
+            or lower_title == "supermag indices"
+        )
+        if not supported or not self._plot_windows:
+            return
+        config = getattr(figure, "_exploremag_omni_config", None)
+        if config is not None and (
+            "wavelet scalogram" in lower_title
+            or "pi pulsation" in lower_title
+            or "pc pulsation" in lower_title
+        ):
+            config["explicit_solar_parameters"] = True
+        window = self._plot_windows[-1]
+        container = self._plot_canvas_container(window)
+        self._add_tick_interval_controls(
+            window, figure, base_axes, before=container
+        )
+
+    # ------------------------------------------------------------------
+    # Manual station/solar stack
+    # ------------------------------------------------------------------
+
+    def _manual_selected_solar_parameters(self) -> list[str]:
+        return self._variables_selected(getattr(self, "_manual_omni_vars", {}))
+
+    def _manual_solar_rows(self) -> list[tuple[str, str, str]]:
+        rows: list[tuple[str, str, str]] = []
+        active = self._active_solar_data()
+        for parameter in self._manual_selected_solar_parameters():
+            data_key = "Propagation time" if parameter == "Timeshift" else parameter
+            sources: list[str] = []
+            for source, data in active:
+                if data_key not in data:
+                    continue
+                sources.append(self.SOURCE_STYLES[source]["short"])
+            rows.append(
+                (
+                    "/".join(sources),
+                    self.SOLAR_PARAMETER_LABELS[parameter],
+                    parameter,
+                )
+            )
+        return rows
+
+    def _configure_manual_tree_columns(self, tree) -> None:
+        columns = (
+            "station", "parameter", "latitude", "longitude",
+            "points", "ymin", "ymax",
+        )
+        tree.configure(columns=columns)
+        headings = {
+            "station": "Station",
+            "parameter": "Parameter",
+            "latitude": "Latitude",
+            "longitude": "Longitude",
+            "points": "Points",
+            "ymin": "ymin",
+            "ymax": "ymax",
+        }
+        widths = {
+            "station": 90, "parameter": 105, "latitude": 85,
+            "longitude": 90, "points": 60, "ymin": 85, "ymax": 85,
+        }
+        for name in columns:
+            tree.heading(name, text=headings[name])
+            tree.column(
+                name,
+                width=widths[name],
+                anchor="center" if name not in {"latitude", "longitude"} else "e",
+                stretch=name in {"ymin", "ymax"},
+            )
+
+    def _refresh_manual_stack_tree(self) -> None:
+        tree = getattr(self, "manual_stack_tree", None)
+        if tree is None or not tree.winfo_exists():
+            return
+        self._configure_manual_tree_columns(tree)
+        previous_selection = set(tree.selection())
+        for item in tree.get_children():
+            tree.delete(item)
+
+        for panel_index, panel in enumerate(self.manual_stack_panels):
+            glat = float(panel.get("glat", np.nan))
+            glon = float(viewer.normalize_longitude(panel.get("glon", np.nan)))
+            selected_points = panel.get("selected_points", [])
+            point_count = (
+                len(selected_points) if isinstance(selected_points, list) else 0
+            )
+            values = (
+                str(panel.get("station", "")),
+                "",
+                f"{glat:.2f}°" if np.isfinite(glat) else "",
+                f"{glon:.2f}°" if np.isfinite(glon) else "",
+                point_count,
+                "" if panel.get("ymin") is None else str(panel.get("ymin")),
+                "" if panel.get("ymax") is None else str(panel.get("ymax")),
+            )
+            item_id = f"panel_{panel_index}"
+            tree.insert("", viewer.tk.END, iid=item_id, values=values)
+            if item_id in previous_selection:
+                tree.selection_add(item_id)
+
+        for row_index, (source, label, parameter) in enumerate(
+            self._manual_solar_rows()
+        ):
+            limits = self._manual_solar_limits.setdefault(
+                parameter, {"ymin": None, "ymax": None}
+            )
+            item_id = f"solar_{row_index}"
+            tree.insert(
+                "",
+                viewer.tk.END,
+                iid=item_id,
+                values=(
+                    source, label, "", "", 0,
+                    "" if limits["ymin"] is None else str(limits["ymin"]),
+                    "" if limits["ymax"] is None else str(limits["ymax"]),
+                ),
+                tags=(f"solar_parameter:{parameter}",),
+            )
+            if item_id in previous_selection:
+                tree.selection_add(item_id)
+
+    def _solar_parameter_for_tree_item(self, item_id: str) -> Optional[str]:
+        tree = self.manual_stack_tree
+        if tree is None or not item_id.startswith("solar_"):
+            return None
+        for tag in tree.item(item_id, "tags"):
+            prefix = "solar_parameter:"
+            if str(tag).startswith(prefix):
+                return str(tag)[len(prefix):]
+        return None
+
+    def _edit_manual_y_axis_cell(self, event) -> None:
+        tree = self.manual_stack_tree
+        if tree is None:
+            return
+        item_id = tree.identify_row(event.y)
+        column_id = tree.identify_column(event.x)
+        field = {"#6": "ymin", "#7": "ymax"}.get(column_id)
+        if not item_id or field is None:
+            return
+        parameter = self._solar_parameter_for_tree_item(item_id)
+        if parameter is None:
+            try:
+                panel_index = int(item_id.rsplit("_", 1)[1])
+            except (IndexError, ValueError):
+                return
+            if not item_id.startswith("panel_") or not (
+                0 <= panel_index < len(self.manual_stack_panels)
+            ):
+                return
+            target = self.manual_stack_panels[panel_index]
+        else:
+            target = self._manual_solar_limits.setdefault(
+                parameter, {"ymin": None, "ymax": None}
+            )
+        bbox = tree.bbox(item_id, column_id)
+        if not bbox:
+            return
+        x_value, y_value, width, height = bbox
+        editor = viewer.ttk.Entry(tree)
+        current = target.get(field)
+        editor.insert(0, "" if current is None else str(current))
+        editor.select_range(0, viewer.tk.END)
+        editor.place(x=x_value, y=y_value, width=width, height=height)
+        editor.focus_set()
+
+        def commit(_event=None) -> None:
+            if not editor.winfo_exists():
+                return
+            target[field] = editor.get().strip() or None
+            editor.destroy()
+            self._refresh_manual_stack_tree()
+
+        editor.bind("<Return>", commit)
+        editor.bind("<FocusOut>", commit)
+        editor.bind("<Escape>", lambda _event: editor.destroy())
+
+    @staticmethod
+    def _validated_axis_limits(
+        label: str, target: dict[str, Any]
+    ) -> tuple[Optional[float], Optional[float]]:
+        ymin, ymax = target.get("ymin"), target.get("ymax")
+        if ymin in (None, "") and ymax in (None, ""):
+            return None, None
+        if ymin in (None, "") or ymax in (None, ""):
+            raise ValueError(
+                f"Enter both ymin and ymax for {label}, or leave both blank."
+            )
+        try:
+            low, high = float(ymin), float(ymax)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"The ymin and ymax values for {label} must be numbers.") from exc
+        if not np.isfinite(low) or not np.isfinite(high) or high <= low:
+            raise ValueError(
+                f"For {label}, ymax must be a finite number greater than ymin."
+            )
+        return low, high
+
+    def apply_manual_y_axes(self) -> None:
+        try:
+            for panel in self.manual_stack_panels:
+                low, high = self._validated_axis_limits(
+                    str(panel.get("station", "station")), panel
+                )
+                panel["ymin"], panel["ymax"] = low, high
+            for parameter, limits in self._manual_solar_limits.items():
+                low, high = self._validated_axis_limits(
+                    self.SOLAR_PARAMETER_LABELS.get(parameter, parameter), limits
+                )
+                limits["ymin"], limits["ymax"] = low, high
+        except ValueError as exc:
+            viewer.messagebox.showerror("Manual y-axis", str(exc))
+            return
+        self._refresh_manual_stack_tree()
+        self._rebuild_manual_stackplot()
+
+    def remove_selected_manual_stack_panels(self) -> None:
+        tree = self.manual_stack_tree
+        if tree is None or not tree.winfo_exists():
+            return
+        selected = [
+            item_id for item_id in tree.selection()
+            if str(item_id).startswith("panel_")
+        ]
+        if not selected:
+            viewer.messagebox.showinfo(
+                "Manual stack",
+                "Select one or more station subplots. Solar rows are removed "
+                "by clearing their subplot checkboxes.",
+            )
+            return
+        indices = []
+        for item_id in selected:
+            try:
+                indices.append(int(str(item_id).rsplit("_", 1)[1]))
+            except (IndexError, ValueError):
+                pass
+        for panel_index in sorted(set(indices), reverse=True):
+            if 0 <= panel_index < len(self.manual_stack_panels):
+                del self.manual_stack_panels[panel_index]
+        self._manual_last_clicked_panel_index = None
+        self._update_manual_stack_status()
+        self._refresh_manual_stack_tree()
+        self._refresh_manual_point_selection_window()
+        self._rebuild_manual_stackplot()
+
+    def _set_manual_stack_mode(self, mode: str) -> None:
+        self.manual_stack_view_mode_var.set(mode)
+        self.manual_stack_view_button_var.set(
+            "Show components" if mode == "dbh" else "Show dBh"
+        )
+        self._rebuild_manual_stackplot()
+        self._refresh_manual_point_selection_window()
+
+    def toggle_manual_stack_view(self) -> None:
+        current = self.manual_stack_view_mode_var.get().strip().lower()
+        self._set_manual_stack_mode("components" if current == "dbh" else "dbh")
+
+    def show_manual_stackplot(self) -> None:
+        existed = bool(
+            self.manual_stack_window is not None
+            and self.manual_stack_window.winfo_exists()
+        )
+        super().show_manual_stackplot()
+        window = self.manual_stack_window
+        if window is None:
+            return
+        self._rename_solar_wind_widgets(window)
+        for child in window.winfo_children():
+            try:
+                if str(child.cget("text")) == "Stations in the manual stack":
+                    child.configure(text="Subplots")
+            except Exception:
+                pass
+        if existed:
+            return
+
+        interaction = self._find_label_frame(window, "Manual-stack plot controls")
+        if interaction is not None:
+            view_button = None
+            for child in interaction.winfo_children():
+                try:
+                    if str(child.cget("textvariable")) == str(
+                        self.manual_stack_view_button_var
+                    ):
+                        view_button = child
+                        break
+                except Exception:
+                    pass
+            dbdt_button = viewer.ttk.Button(
+                interaction,
+                text="dB/dt",
+                command=lambda: self._set_manual_stack_mode("dbdt"),
+            )
+            options = {"side": viewer.tk.LEFT, "padx": (4, 4)}
+            if view_button is not None:
+                options["after"] = view_button
+            dbdt_button.pack(**options)
+            viewer.ttk.Button(
+                interaction,
+                text="dBh/dt",
+                command=lambda: self._set_manual_stack_mode("dbhdt"),
+            ).pack(side=viewer.tk.LEFT, padx=(4, 4), after=dbdt_button)
+
+        tick_frame = viewer.ttk.LabelFrame(
+            window, text="X-axis tick intervals", padding=(6, 3)
+        )
+        before = None
+        for child in window.winfo_children():
+            try:
+                if str(child.cget("text")) == "Subplots":
+                    before = child
+                    break
+            except Exception:
+                pass
+        options = {"fill": viewer.tk.X, "padx": 5, "pady": (0, 5)}
+        if before is not None:
+            options["before"] = before
+        tick_frame.pack(**options)
+        variables = (self.manual_major_tick_var, self.manual_minor_tick_var)
+        self._populate_tick_controls(
+            tick_frame,
+            variables,
+            lambda: self._apply_manual_tick_intervals(show_errors=True),
+        )
+        self._refresh_manual_stack_tree()
+        self._rebuild_manual_stackplot()
+
+    def _apply_manual_tick_intervals(self, *, show_errors: bool) -> None:
+        if self.manual_stack_figure is None:
+            return
+        self._apply_tick_intervals(
+            self.manual_stack_figure,
+            self._time_series_axes(self.manual_stack_figure)
+            or list(self._manual_stack_axes),
+            (self.manual_major_tick_var, self.manual_minor_tick_var),
+            show_errors=show_errors,
+        )
+
+    def _transform_manual_derivative_v18(self, mode: str) -> None:
+        if self.data is None or self.manual_stack_figure is None:
+            return
+        scale, units = viewer.derivative_display(self.data)
+        all_values: list[np.ndarray] = []
+        dbh_derivative = mode == "dbhdt"
+        legend_handles: dict[str, Line2D] = {}
+        for panel_index, (axis, plot_data, panel) in enumerate(
+            zip(
+                self._manual_stack_axes,
+                self._manual_stack_plot_data,
+                self.manual_stack_panels,
+            )
+        ):
+            values = np.asarray(plot_data.get("values", []), dtype=float)
+            times = np.asarray(plot_data.get("plot_times", []), dtype=object)
+            if values.ndim != 2:
+                continue
+            global_indices = np.asarray(
+                plot_data.get("global_indices", []), dtype=int
+            )
+            station_index = int(panel.get("station_index", -1))
+            if (
+                not dbh_derivative
+                and 0 <= station_index < len(self.data.station_codes)
+                and len(global_indices) == len(times)
+            ):
+                values = viewer.mask_bad_magnetometer_values(
+                    np.asarray(
+                        self.data.nez[station_index, global_indices, :],
+                        dtype=float,
+                    )
+                )
+            derivatives = np.full_like(values, np.nan, dtype=float)
+            for column in range(values.shape[1]):
+                derivatives[:, column] = viewer.finite_time_derivative(
+                    values[:, column], times, scale
+                )
+            labels = ["dBh/dt"] if dbh_derivative else [
+                "dBn/dt", "dBe/dt", "dBz/dt"
+            ]
+            base_trace_labels = (
+                {"dBh (horizontal)", "dBh"}
+                if dbh_derivative
+                else {
+                    "dBn (North)",
+                    "dBe (East)",
+                    "dBz (Vertical)",
+                    "dBx (geographic north)",
+                    "dBy (geographic east)",
+                    "dBz (vertical)",
+                    "dBn",
+                    "dBe",
+                    "dBz",
+                }
+            )
+            trace_lines = [
+                line for line in axis.get_lines()
+                if str(line.get_label()) in base_trace_labels
+            ]
+            enabled_columns = (
+                [0]
+                if dbh_derivative
+                else [
+                    index
+                    for index, variable in enumerate(self.manual_component_vars)
+                    if bool(variable.get())
+                ]
+            )
+            for line, column in zip(trace_lines, enabled_columns):
+                line.set_ydata(derivatives[:, column])
+                line.set_label(labels[column])
+                label = labels[column]
+                if label not in legend_handles:
+                    legend_handles[label] = Line2D(
+                        [],
+                        [],
+                        color=line.get_color(),
+                        linestyle=line.get_linestyle(),
+                        linewidth=line.get_linewidth(),
+                        alpha=line.get_alpha(),
+                        label=label,
+                    )
+            plot_data["values"] = derivatives
+            plot_data["component_symbols"] = tuple(labels)
+            plot_data["view_mode"] = mode
+            finite = derivatives[np.isfinite(derivatives)]
+            if finite.size:
+                all_values.append(finite)
+            station = str(panel.get("station", ""))
+            glat = float(panel.get("glat", np.nan))
+            glon = float(viewer.normalize_longitude(panel.get("glon", np.nan)))
+            lat_text = f"{glat:.2f}°" if np.isfinite(glat) else "n/a"
+            lon_text = f"{glon:.2f}°" if np.isfinite(glon) else "n/a"
+            quantity = "dBh/dt" if dbh_derivative else "dB/dt"
+            axis.set_ylabel(
+                f"{station}, {quantity} ({units})\n{lat_text} N, {lon_text} E",
+                fontsize=8,
+            )
+            current_legend = axis.get_legend()
+            if current_legend is not None:
+                current_legend.remove()
+            axis.relim()
+            axis.autoscale_view(scalex=False, scaley=True)
+
+        if self.manual_equal_y_scale and all_values:
+            combined = np.concatenate(all_values)
+            low, high = float(np.nanmin(combined)), float(np.nanmax(combined))
+            padding = max((high - low) * 0.05, 1.0e-9)
+            for axis in self._manual_stack_axes:
+                axis.set_ylim(low - padding, high + padding)
+        for axis, panel in zip(self._manual_stack_axes, self.manual_stack_panels):
+            low, high = panel.get("ymin"), panel.get("ymax")
+            if isinstance(low, (int, float)) and isinstance(high, (int, float)):
+                if np.isfinite(low) and np.isfinite(high) and high > low:
+                    axis.set_ylim(float(low), float(high))
+                    axis._exploremag_fixed_y_limits = True
+
+        figure = self.manual_stack_figure
+        for legend in list(figure.legends):
+            legend.remove()
+        ordered_labels = (
+            ["dBh/dt"]
+            if dbh_derivative
+            else ["dBn/dt", "dBe/dt", "dBz/dt"]
+        )
+        handles = [
+            legend_handles[label]
+            for label in ordered_labels
+            if label in legend_handles
+        ]
+        if handles:
+            figure.legend(
+                handles=handles,
+                labels=[handle.get_label() for handle in handles],
+                loc="upper center",
+                bbox_to_anchor=(0.5, 0.995),
+                ncol=len(handles),
+                frameon=False,
+            )
+
+    def _apply_manual_solar_limits(self, figure) -> None:
+        if (
+            figure is None
+            or figure is not getattr(self, "manual_stack_figure", None)
+        ):
+            return
+        for axis in figure.axes:
+            parameter = getattr(axis, "_exploremag_solar_parameter", None)
+            limits = self._manual_solar_limits.get(str(parameter))
+            if not limits or axis.yaxis.get_label_position() != "left":
+                continue
+            low, high = limits.get("ymin"), limits.get("ymax")
+            if isinstance(low, (int, float)) and isinstance(high, (int, float)):
+                if np.isfinite(low) and np.isfinite(high) and high > low:
+                    axis.set_ylim(float(low), float(high))
+                    axis._exploremag_fixed_y_limits = True
+
+    def _rebuild_manual_stackplot(self) -> None:
+        requested_mode = self.manual_stack_view_mode_var.get().strip().lower()
+        derivative_mode = requested_mode in {"dbdt", "dbhdt"}
+        if derivative_mode:
+            self.manual_stack_view_mode_var.set(
+                "dbh" if requested_mode == "dbhdt" else "components"
+            )
+        try:
+            super()._rebuild_manual_stackplot()
+        finally:
+            if derivative_mode:
+                self.manual_stack_view_mode_var.set(requested_mode)
+        if derivative_mode:
+            self._transform_manual_derivative(requested_mode)
+        self._apply_manual_solar_limits(self.manual_stack_figure)
+        self._apply_manual_tick_intervals(show_errors=False)
+        self._align_time_series_ticks(self.manual_stack_figure)
+        if self.manual_stack_canvas is not None:
+            self.manual_stack_canvas.draw_idle()
+
+    def save_manual_stackplot(self) -> None:
+        if self.manual_stack_figure is None:
+            viewer.messagebox.showinfo(
+                "Save manual stack", "There is no manual stack to save."
+            )
+            return
+        mode = self.manual_stack_view_mode_var.get().strip().lower()
+        token = {
+            "dbh": "dBh",
+            "dbdt": f"{self.plot_coordinate_var.get().strip().upper()}_dB_dt",
+            "dbhdt": "dBh_dt",
+        }.get(mode, self.plot_coordinate_var.get().strip().upper())
+        self.save_figure_png(
+            self.manual_stack_figure,
+            self._plot_filename(f"{token}_manual_station_stack"),
+        )
+
+    # ------------------------------------------------------------------
+    # Automatic stacked-component windows and clean PNG export
+    # ------------------------------------------------------------------
+
+    def _add_latest_stack_tick_controls(self, start_index: int) -> None:
+        for record in self._automatic_stack_plots[start_index:]:
+            window = record.get("window")
+            axis = record.get("axis")
+            canvas = record.get("canvas")
+            if window is None or axis is None or canvas is None:
+                continue
+            children = window.winfo_children()
+            before = children[1] if len(children) > 1 else None
+            self._add_tick_interval_controls(
+                window, canvas.figure, [axis], before=before
+            )
+
+            def hide_hover_annotations(_event, figure=canvas.figure) -> None:
+                changed = False
+                for annotation in self._hover_annotations(figure):
+                    if annotation.get_visible():
+                        annotation.set_visible(False)
+                        changed = True
+                if changed:
+                    figure.canvas.draw_idle()
+
+            # This also covers PNGs saved from Matplotlib's toolbar: moving
+            # from the plot to either Save control clears the hover readout.
+            record["leave_cid"] = canvas.mpl_connect(
+                "figure_leave_event", hide_hover_annotations
+            )
+
+    def _create_stack_plot_window(self, *args, **kwargs) -> None:
+        start = len(self._automatic_stack_plots)
+        super()._create_stack_plot_window(*args, **kwargs)
+        self._add_latest_stack_tick_controls(start)
+        for record in self._automatic_stack_plots[start:]:
+            self._align_time_series_ticks(record["canvas"].figure)
+
+    def _create_dbh_stack_plot_window(self, *args, **kwargs) -> None:
+        start = len(self._automatic_stack_plots)
+        super()._create_dbh_stack_plot_window(*args, **kwargs)
+        self._add_latest_stack_tick_controls(start)
+        for record in self._automatic_stack_plots[start:]:
+            self._align_time_series_ticks(record["canvas"].figure)
+
+    @staticmethod
+    def _is_stacked_component_figure(figure) -> bool:
+        return any(
+            str(axis.get_title()).strip().lower().startswith("stacked ")
+            for axis in figure.axes
+        )
+
+    @staticmethod
+    def _hover_annotations(figure) -> list[Annotation]:
+        annotations: list[Annotation] = []
+        for artist in figure.findobj(match=Annotation):
+            patch = artist.get_bbox_patch()
+            if patch is None or getattr(artist, "arrow_patch", None) is None:
+                continue
+            red, green, blue, _alpha = patch.get_facecolor()
+            if red >= 0.80 and green >= 0.80 and blue <= 0.85:
+                annotations.append(artist)
+        return annotations
+
+    def save_figure_png(self, figure, default_name: str) -> None:
+        hidden: list[tuple[Any, bool]] = []
+        if figure is not None and self._is_stacked_component_figure(figure):
+            for annotation in self._hover_annotations(figure):
+                hidden.append((annotation, bool(annotation.get_visible())))
+                annotation.set_visible(False)
+        try:
+            super().save_figure_png(figure, default_name)
+        finally:
+            for annotation, visible in hidden:
+                annotation.set_visible(visible)
+            canvas = getattr(figure, "canvas", None) if figure is not None else None
+            if canvas is not None:
+                canvas.draw_idle()
+
+    # ------------------------------------------------------------------
+    # MLT meridians and north-polar map projection
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def normalize_mlt(value: float) -> float:
+        """Normalize an MLT hour to [0, 24)."""
+        return float(value) % 24.0
+
+    @classmethod
+    def calculate_mlt_span(cls, minimum: float, maximum: float) -> float:
+        """Return the positive wrapped MLT span; equal ends mean 24 h."""
+        span = (cls.normalize_mlt(maximum) - cls.normalize_mlt(minimum)) % 24.0
+        return 24.0 if np.isclose(span, 0.0) else float(span)
+
+    @classmethod
+    def _mlt_is_in_range(
+        cls, mlt: float, mlt_range: Optional[tuple[float, float, float]]
+    ) -> bool:
+        if mlt_range is None:
+            return True
+        minimum, _maximum, span = mlt_range
+        offset = (cls.normalize_mlt(mlt) - minimum) % 24.0
+        return bool(offset <= span + 1.0e-9)
+
+    def _selected_mlt_range(
+        self, *, show_errors: bool = False
+    ) -> Optional[tuple[float, float, float]]:
+        minimum_text = self.map_mlt_min_var.get().strip()
+        maximum_text = self.map_mlt_max_var.get().strip()
+        if not minimum_text and not maximum_text:
+            return None
+        try:
+            if not minimum_text or not maximum_text:
+                raise ValueError(
+                    "Enter both MLTmin and MLTmax, or leave both blank."
+                )
+            minimum_raw = float(minimum_text)
+            maximum_raw = float(maximum_text)
+            if not (
+                np.isfinite(minimum_raw)
+                and np.isfinite(maximum_raw)
+                and 0.0 <= minimum_raw <= 24.0
+                and 0.0 <= maximum_raw <= 24.0
+            ):
+                raise ValueError("MLTmin and MLTmax must be between 0 and 24.")
+        except ValueError as exc:
+            if show_errors:
+                viewer.messagebox.showerror("Map display options", str(exc))
+            return None
+        minimum = self.normalize_mlt(minimum_raw)
+        maximum = self.normalize_mlt(maximum_raw)
+        span = self.calculate_mlt_span(minimum_raw, maximum_raw)
+        return minimum, maximum, span
+
+    def _map_display_options_changed(self, _event=None) -> None:
+        """Validate shared controls and refresh the persistent station map."""
+        minimum_text = self.map_mlt_min_var.get().strip()
+        maximum_text = self.map_mlt_max_var.get().strip()
+        selected_range = self._selected_mlt_range(
+            show_errors=bool(minimum_text or maximum_text)
+        )
+        if (minimum_text or maximum_text) and selected_range is None:
+            return
+        any_meridian = any(
+            bool(variable.get())
+            for variable in self.map_mlt_meridian_vars.values()
+        )
+        self.map_display_mlt_var.set(any_meridian)
+        self.map_view_button_var.set(
+            "Map view: Polar"
+            if self.map_polar_var.get()
+            else "Map view: PlateCarree"
+        )
+        station_axis = getattr(self, "map_axes", None)
+        if station_axis is not None and getattr(
+            station_axis, "projection", None
+        ) is not None:
+            previous = self._map_polar_override
+            self._map_polar_override = bool(self.station_map_polar_var.get())
+            try:
+                with self._map_reference(self._station_map_reference_time()):
+                    self._decorate_map_axis(station_axis)
+            finally:
+                self._map_polar_override = previous
+        for window in list(getattr(self, "_plot_windows", [])):
+            record = getattr(window, "_exploremag_map_toggle", None)
+            if record is None:
+                continue
+            active = (
+                record["alternate_axis"]
+                if record.get("alternate_axis") is not None
+                else record["source_axis"]
+            )
+            reference = getattr(
+                record["source_axis"],
+                "_exploremag_reference_time",
+                self._map_reference_time(),
+            )
+            previous = self._map_polar_override
+            self._map_polar_override = bool(record["polar"])
+            try:
+                with self._map_reference(reference):
+                    self._decorate_map_axis(active)
+            finally:
+                self._map_polar_override = previous
+
+    def _global_map_view_changed(self, _event=None) -> None:
+        """Apply Plot mode's projection choice to non-station map windows."""
+        self._map_display_options_changed(_event)
+        requested_polar = bool(self.map_polar_var.get())
+        for window in list(getattr(self, "_plot_windows", [])):
+            record = getattr(window, "_exploremag_map_toggle", None)
+            if record is None or bool(record["polar"]) == requested_polar:
+                continue
+            self._set_map_axis_projection(record, requested_polar)
+
+    _MAP_SCENE_METHODS = (
+        "add_feature", "gridlines", "set_global", "set_extent", "set_aspect",
+        "scatter", "plot", "quiver", "contour", "contourf", "pcolormesh",
+        "text", "annotate", "add_patch", "clabel", "set_title", "set_xlabel",
+        "set_ylabel", "grid", "axvline", "axhline",
+    )
+
+    def _install_map_scene_recorder(
+        self, axis, requested_projection, polar: bool
+    ) -> None:
+        """Record geographic drawing calls so the same scene can be reprojected."""
+        if getattr(axis, "_exploremag_scene", None) is not None:
+            return
+        axis._exploremag_scene = []
+        axis._exploremag_scene_recording = True
+        axis._exploremag_source_polar = bool(polar)
+        axis._exploremag_regional_projection = requested_projection
+        for method_name in self._MAP_SCENE_METHODS:
+            original_method = getattr(axis, method_name, None)
+            if original_method is None or not callable(original_method):
+                continue
+
+            def recorded(*args, _name=method_name, _method=original_method, **kwargs):
+                result = _method(*args, **kwargs)
+                if getattr(axis, "_exploremag_scene_recording", False):
+                    axis._exploremag_scene.append((_name, args, kwargs, result))
+                return result
+
+            setattr(axis, method_name, recorded)
+
+    @staticmethod
+    def _replace_map_scene_value(value, replacements: dict[int, Any], source, target):
+        replacement = replacements.get(id(value))
+        if replacement is not None:
+            return replacement
+        if value is source.transAxes:
+            return target.transAxes
+        if value is source.transData:
+            return target.transData
+        if isinstance(value, tuple):
+            return tuple(
+                ExploreMagAnalyzer._replace_map_scene_value(
+                    item, replacements, source, target
+                )
+                for item in value
+            )
+        if isinstance(value, list):
+            return [
+                ExploreMagAnalyzer._replace_map_scene_value(
+                    item, replacements, source, target
+                )
+                for item in value
+            ]
+        if isinstance(value, dict):
+            return {
+                key: ExploreMagAnalyzer._replace_map_scene_value(
+                    item, replacements, source, target
+                )
+                for key, item in value.items()
+            }
+        return value
+
+    def _replay_map_scene(self, source, target) -> None:
+        replacements: dict[int, Any] = {}
+
+        def copy_artist_state(old, new) -> None:
+            try:
+                new.set_visible(old.get_visible())
+            except Exception:
+                pass
+            try:
+                new.set_offsets(old.get_offsets())
+            except Exception:
+                pass
+            try:
+                new.set_data(*old.get_data())
+            except Exception:
+                pass
+
+        for method_name, args, kwargs, old_result in list(source._exploremag_scene):
+            method = getattr(target, method_name, None)
+            if method is None:
+                continue
+            replay_args = self._replace_map_scene_value(
+                args, replacements, source, target
+            )
+            replay_kwargs = self._replace_map_scene_value(
+                kwargs, replacements, source, target
+            )
+            try:
+                new_result = method(*replay_args, **replay_kwargs)
+            except Exception:
+                # A failed optional label or transform must not discard the
+                # station/vector/contour layers that can still be replayed.
+                continue
+            replacements[id(old_result)] = new_result
+            copy_artist_state(old_result, new_result)
+            old_items = old_result if isinstance(old_result, (list, tuple)) else ()
+            new_items = new_result if isinstance(new_result, (list, tuple)) else ()
+            for old_item, new_item in zip(old_items, new_items):
+                replacements[id(old_item)] = new_item
+                copy_artist_state(old_item, new_item)
+            for attribute in (
+                "top_labels", "bottom_labels", "left_labels", "right_labels"
+            ):
+                if hasattr(old_result, attribute) and hasattr(new_result, attribute):
+                    setattr(new_result, attribute, getattr(old_result, attribute))
+
+    def _set_map_axis_projection(self, record: dict[str, Any], polar: bool) -> None:
+        source = record["source_axis"]
+        figure = source.figure
+        alternate = record.get("alternate_axis")
+        if alternate is not None:
+            try:
+                alternate.remove()
+            except Exception:
+                pass
+            record["alternate_axis"] = None
+        if polar == bool(source._exploremag_source_polar):
+            source.set_visible(True)
+            active = source
+        else:
+            source.set_visible(False)
+            reference = getattr(
+                source, "_exploremag_reference_time", self._map_reference_time()
+            )
+            previous = self._map_polar_override
+            self._map_polar_override = bool(polar)
+            try:
+                with self._map_reference(reference):
+                    if polar:
+                        projection = viewer.ccrs.NorthPolarStereo(
+                            central_longitude=self._polar_central_longitude()
+                        )
+                    else:
+                        projection = source._exploremag_regional_projection
+                    active = figure.add_axes(
+                        source.get_position(), projection=projection
+                    )
+                    active._exploremag_station_latitudes = list(
+                        getattr(source, "_exploremag_station_latitudes", [])
+                    )
+                    self._replay_map_scene(source, active)
+                    self._decorate_map_axis(active)
+            finally:
+                self._map_polar_override = previous
+            record["alternate_axis"] = active
+        record["polar"] = bool(polar)
+        record["button_var"].set("Regional Map" if polar else "Polar Map")
+        canvas = getattr(figure, "canvas", None)
+        if canvas is not None:
+            canvas.draw_idle()
+
+    def _install_map_window_toggle(self, window, figure) -> None:
+        axes = [
+            axis
+            for axis in figure.axes
+            if getattr(axis, "_exploremag_scene", None) is not None
+        ]
+        if not axes or getattr(window, "_exploremag_map_toggle", None) is not None:
+            return
+        # Current ExploreMag map windows contain one geographic analysis axes;
+        # colorbar and time-series axes are deliberately left untouched.
+        source = axes[0]
+        polar = bool(source._exploremag_source_polar)
+        button_var = viewer.tk.StringVar(
+            value="Regional Map" if polar else "Polar Map"
+        )
+        frames = [
+            child
+            for child in window.winfo_children()
+            if "Frame" in str(child.winfo_class())
+        ]
+        button_frame = next(
+            (
+                frame
+                for frame in frames
+                if not frame.winfo_children()
+                or all(
+                    child.winfo_manager() in {"", "pack"}
+                    for child in frame.winfo_children()
+                )
+            ),
+            None,
+        )
+        if button_frame is None:
+            return
+        record = {
+            "source_axis": source,
+            "alternate_axis": None,
+            "polar": polar,
+            "button_var": button_var,
+        }
+
+        def toggle() -> None:
+            self._set_map_axis_projection(record, not bool(record["polar"]))
+
+        button = viewer.ttk.Button(
+            button_frame, textvariable=button_var, command=toggle
+        )
+        button.pack(side=viewer.tk.RIGHT, padx=(0, 5))
+        if not viewer.HAS_CARTOPY:
+            button.configure(state=viewer.tk.DISABLED)
+        record["button"] = button
+        window._exploremag_map_toggle = record
+
+    @contextmanager
+    def _capture_map_axes(self, *, polar_override: Optional[bool] = None):
+        """Capture geographic axes and optionally substitute NorthPolarStereo."""
+        if self._map_capture_depth:
+            self._map_capture_depth += 1
+            try:
+                yield self._captured_map_axes
+            finally:
+                self._map_capture_depth -= 1
+            return
+
+        self._map_capture_depth = 1
+        self._captured_map_axes = []
+        previous_polar_override = self._map_polar_override
+        if polar_override is not None:
+            self._map_polar_override = bool(polar_override)
+        original = MatplotlibFigure.add_subplot
+        polar_requested = bool(
+            (
+                self._map_polar_override
+                if self._map_polar_override is not None
+                else self.map_polar_var.get()
+            )
+            and viewer.HAS_CARTOPY
+        )
+        selected_range = self._selected_mlt_range(show_errors=False)
+
+        def add_subplot(figure, *args, **kwargs):
+            projection = kwargs.get("projection")
+            requested_projection = projection
+            geographic = bool(
+                viewer.HAS_CARTOPY
+                and projection is not None
+                and isinstance(projection, viewer.ccrs.PlateCarree)
+            )
+            if geographic and polar_requested:
+                kwargs["projection"] = viewer.ccrs.NorthPolarStereo(
+                    central_longitude=self._polar_central_longitude()
+                )
+            elif geographic and selected_range is not None:
+                minimum, _maximum, span = selected_range
+                sector_center = self.normalize_mlt(minimum + span / 2.0)
+                kwargs["projection"] = viewer.ccrs.PlateCarree(
+                    central_longitude=self._mlt_geographic_longitude(
+                        sector_center
+                    )
+                )
+            axis = original(figure, *args, **kwargs)
+            if geographic:
+                self._install_map_scene_recorder(
+                    axis, requested_projection, polar_requested
+                )
+                if polar_requested:
+                    self._track_map_station_latitudes(axis)
+                self._captured_map_axes.append(axis)
+            return axis
+
+        MatplotlibFigure.add_subplot = add_subplot
+        try:
+            yield self._captured_map_axes
+        finally:
+            MatplotlibFigure.add_subplot = original
+            self._map_capture_depth = 0
+            self._map_polar_override = previous_polar_override
+
+    def _map_reference_time(self) -> datetime:
+        if self._map_reference_time_override is not None:
+            return self._map_reference_time_override
+        for variable_name in (
+            "pi2_start_var",
+            "map_start_entry_var",
+            "manual_start_entry_var",
+        ):
+            variable = getattr(self, variable_name, None)
+            if variable is None:
+                continue
+            try:
+                text = variable.get().strip()
+                if text:
+                    return self._parse_gui_datetime(text, "Map reference time")
+            except Exception:
+                pass
+        try:
+            start, end = self._plot_interval()
+            return start + (end - start) / 2
+        except Exception:
+            return datetime.utcnow()
+
+    def _polar_central_longitude(self) -> float:
+        """Orient the projection using the geographic location of 00 MLT."""
+        reference = self._map_reference_time()
+        longitudes, _latitudes = self._mlt_meridian_coordinates(
+            0.0, reference, self._polar_minimum_latitude()
+        )
+        longitude = float(longitudes[0]) if len(longitudes) else 0.0
+        if self.map_mlt_orientation_var.get() == self.MLT_ORIENTATIONS[1]:
+            longitude += 180.0
+        return float(viewer.normalize_longitude(longitude))
+
+    def _mlt_geographic_longitude(self, mlt: float) -> float:
+        longitudes, _latitudes = self._mlt_meridian_coordinates(
+            mlt,
+            self._map_reference_time(),
+            self._nonpolar_minimum_latitude(),
+        )
+        return float(longitudes[0]) if len(longitudes) else 0.0
+
+    def _plot_reference_time(self) -> datetime:
+        try:
+            start, end = self._plot_interval()
+            return start + (end - start) / 2
+        except Exception:
+            return self._reference_time_from_data()
+
+    @staticmethod
+    def _geographic_latitudes_from_plot_call(
+        args: tuple[Any, ...], kwargs: dict[str, Any], *, minimum_args: int
+    ) -> np.ndarray:
+        """Return latitude inputs from a geographic scatter/quiver call."""
+        if len(args) < minimum_args:
+            return np.empty(0, dtype=float)
+        transform = kwargs.get("transform")
+        if not (
+            viewer.HAS_CARTOPY
+            and transform is not None
+            and isinstance(transform, viewer.ccrs.PlateCarree)
+        ):
+            return np.empty(0, dtype=float)
+        try:
+            latitudes = np.ma.asarray(args[1], dtype=float).compressed()
+        except (TypeError, ValueError):
+            return np.empty(0, dtype=float)
+        return latitudes[
+            np.isfinite(latitudes)
+            & (latitudes >= -90.0)
+            & (latitudes <= 90.0)
+        ]
+
+    def _track_map_station_latitudes(self, axis) -> None:
+        """Record station latitudes passed to shared map marker/vector layers.
+
+        The inherited renderers use several different station subsets: all
+        loaded stations, a requested map region, successfully processed ULF
+        stations, or the current Pi2 selection.  Recording the coordinates at
+        the common GeoAxes boundary keeps the polar extent tied to the data
+        that each renderer actually plots without section-specific limits.
+        """
+        if getattr(axis, "_exploremag_tracks_station_latitudes", False):
+            return
+        axis._exploremag_tracks_station_latitudes = True
+        axis._exploremag_station_latitudes = []
+
+        original_scatter = axis.scatter
+
+        def tracked_scatter(*args, **kwargs):
+            # Hollow oversized circles/stars are event or emphasis overlays,
+            # not station-data layers.  Their locations must not change the
+            # station-derived polar boundary.
+            facecolors = kwargs.get("facecolors", kwargs.get("facecolor"))
+            hollow_overlay = (
+                isinstance(facecolors, str)
+                and facecolors.strip().lower() == "none"
+            )
+            latitudes = (
+                np.empty(0, dtype=float)
+                if hollow_overlay
+                else self._geographic_latitudes_from_plot_call(
+                    args, kwargs, minimum_args=2
+                )
+            )
+            if len(latitudes):
+                axis._exploremag_station_latitudes.append(latitudes)
+            return original_scatter(*args, **kwargs)
+
+        original_quiver = axis.quiver
+
+        def tracked_quiver(*args, **kwargs):
+            latitudes = self._geographic_latitudes_from_plot_call(
+                args, kwargs, minimum_args=4
+            )
+            if len(latitudes):
+                axis._exploremag_station_latitudes.append(latitudes)
+            return original_quiver(*args, **kwargs)
+
+        axis.scatter = tracked_scatter
+        axis.quiver = tracked_quiver
+
+    def _nonpolar_minimum_latitude(self) -> float:
+        """Retain the existing meridian/sector bounds for normal maps."""
+        if self.data is None:
+            return 40.0
+        selected = sorted(getattr(self, "selected_station_indices", set()))
+        indices = np.asarray(
+            selected if selected else np.arange(len(self.data.glat)), dtype=int
+        )
+        latitudes = np.asarray(self.data.glat[indices], dtype=float)
+        latitudes = latitudes[np.isfinite(latitudes)]
+        if not len(latitudes):
+            return 40.0
+        return float(np.clip(np.min(latitudes) - 5.0, 20.0, 75.0))
+
+    def _polar_minimum_latitude(self, axis=None) -> float:
+        """Return the lowest plotted station latitude with a 3° margin."""
+        latitude_groups = (
+            getattr(axis, "_exploremag_station_latitudes", [])
+            if axis is not None
+            else []
+        )
+        if latitude_groups:
+            latitudes = np.concatenate(latitude_groups)
+            latitudes = latitudes[np.isfinite(latitudes)]
+            if len(latitudes):
+                # Latitude extents cannot extend beyond the geographic pole.
+                return float(max(-90.0, np.min(latitudes) - 3.0))
+        if self.data is None:
+            return 40.0
+        selected = sorted(getattr(self, "selected_station_indices", set()))
+        indices = np.asarray(
+            selected if selected else np.arange(len(self.data.glat)), dtype=int
+        )
+        latitudes = np.asarray(self.data.glat[indices], dtype=float)
+        latitudes = latitudes[np.isfinite(latitudes)]
+        if not len(latitudes):
+            return 40.0
+        return float(max(-90.0, np.min(latitudes) - 3.0))
+
+    def _mlt_meridian_coordinates(
+        self,
+        mlt: float,
+        reference: datetime,
+        minimum_latitude: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return a north-hemisphere AACGM meridian in geographic coordinates."""
+        # AACGM-v2 2.6.x uses IGRF-12 coefficients covering [1990, 2025).
+        # Avoid its noisy native-code error path outside that supported range.
+        if aacgmv2 is not None and 1990 <= reference.year < 2025:
+            try:
+                magnetic_longitude = float(
+                    np.asarray(
+                        aacgmv2.convert_mlt(
+                            np.asarray([float(mlt)]), reference, m2a=True
+                        ),
+                        dtype=float,
+                    ).reshape(-1)[0]
+                )
+                magnetic_latitudes = np.linspace(
+                    max(40.0, minimum_latitude - 3.0), 89.0, 180
+                )
+                geographic_latitudes, geographic_longitudes, _radii = (
+                    aacgmv2.convert_latlon_arr(
+                        magnetic_latitudes,
+                        np.full_like(magnetic_latitudes, magnetic_longitude),
+                        np.zeros_like(magnetic_latitudes),
+                        reference,
+                        method_code="A2G",
+                    )
+                )
+                geographic_latitudes = np.asarray(
+                    geographic_latitudes, dtype=float
+                )
+                geographic_longitudes = np.asarray(
+                    viewer.normalize_longitude(geographic_longitudes), dtype=float
+                )
+                finite = np.isfinite(geographic_latitudes) & np.isfinite(
+                    geographic_longitudes
+                )
+                if np.count_nonzero(finite) >= 2:
+                    return (
+                        geographic_longitudes[finite],
+                        geographic_latitudes[finite],
+                    )
+            except Exception:
+                pass
+
+        # Fallback: approximate local time from UT and geographic longitude.
+        utc_hours = (
+            reference.hour
+            + reference.minute / 60.0
+            + reference.second / 3600.0
+        )
+        longitude = float(
+            viewer.normalize_longitude(15.0 * (float(mlt) - utc_hours))
+        )
+        return (
+            np.asarray([longitude, longitude], dtype=float),
+            np.asarray([minimum_latitude, 89.0], dtype=float),
+        )
+
+    def _mlt_sector_points(
+        self,
+        mlt_range: tuple[float, float, float],
+        reference: datetime,
+        minimum_latitude: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Sample the actual wrapped magnetic-local-time sector."""
+        minimum, _maximum, span = mlt_range
+        samples = np.linspace(minimum, minimum + span, 17)
+        longitude_parts: list[np.ndarray] = []
+        latitude_parts: list[np.ndarray] = []
+        for sample in samples:
+            longitudes, latitudes = self._mlt_meridian_coordinates(
+                self.normalize_mlt(float(sample)), reference, minimum_latitude
+            )
+            longitude_parts.append(longitudes)
+            latitude_parts.append(latitudes)
+        return np.concatenate(longitude_parts), np.concatenate(latitude_parts)
+
+    def _apply_mlt_limits(
+        self,
+        axis,
+        mlt_range: Optional[tuple[float, float, float]],
+        reference: datetime,
+        minimum_latitude: float,
+        polar: bool,
+    ) -> None:
+        """Apply full-polar or sector-specific projected bounds."""
+        data_crs = viewer.ccrs.PlateCarree()
+        if polar and (mlt_range is None or mlt_range[2] >= 12.0):
+            axis.set_extent(
+                [-180.0, 180.0, minimum_latitude, 90.0], crs=data_crs
+            )
+            theta = np.linspace(0.0, 2.0 * np.pi, 361)
+            circle = np.column_stack(
+                (0.5 + 0.5 * np.sin(theta), 0.5 + 0.5 * np.cos(theta))
+            )
+            axis.set_boundary(MatplotlibPath(circle), transform=axis.transAxes)
+            axis.set_aspect("equal")
+            for gridliner in getattr(axis, "_gridliners", []):
+                gridliner.top_labels = False
+                gridliner.bottom_labels = False
+                gridliner.left_labels = False
+                gridliner.right_labels = False
+            return
+        if mlt_range is None:
+            return
+        longitudes, latitudes = self._mlt_sector_points(
+            mlt_range, reference, minimum_latitude
+        )
+        projected = axis.projection.transform_points(
+            data_crs, longitudes, latitudes
+        )
+        finite = np.isfinite(projected[:, 0]) & np.isfinite(projected[:, 1])
+        if np.count_nonzero(finite) < 2:
+            return
+        x_values = projected[finite, 0]
+        y_values = projected[finite, 1]
+        x_low, x_high = float(np.min(x_values)), float(np.max(x_values))
+        y_low, y_high = float(np.min(y_values)), float(np.max(y_values))
+        x_padding = max((x_high - x_low) * 0.04, 1.0e-6)
+        y_padding = max((y_high - y_low) * 0.04, 1.0e-6)
+        axis.set_xlim(x_low - x_padding, x_high + x_padding)
+        axis.set_ylim(y_low - y_padding, y_high + y_padding)
+        if polar:
+            axis.set_aspect("equal")
+            for gridliner in getattr(axis, "_gridliners", []):
+                gridliner.top_labels = False
+                gridliner.bottom_labels = False
+                gridliner.left_labels = False
+                gridliner.right_labels = False
+
+    @staticmethod
+    def _visible_meridian_indices(axis, longitudes, latitudes) -> np.ndarray:
+        projected = axis.projection.transform_points(
+            viewer.ccrs.PlateCarree(), longitudes, latitudes
+        )
+        x_low, x_high = sorted(axis.get_xlim())
+        y_low, y_high = sorted(axis.get_ylim())
+        return np.flatnonzero(
+            np.isfinite(projected[:, 0])
+            & np.isfinite(projected[:, 1])
+            & (projected[:, 0] >= x_low)
+            & (projected[:, 0] <= x_high)
+            & (projected[:, 1] >= y_low)
+            & (projected[:, 1] <= y_high)
+        )
+
+    def _decorate_map_axis(self, axis) -> None:
+        if not viewer.HAS_CARTOPY:
+            return
+        polar = bool(
+            self._map_polar_override
+            if self._map_polar_override is not None
+            else self.map_polar_var.get()
+        )
+        minimum_latitude = (
+            self._polar_minimum_latitude(axis)
+            if polar
+            else self._nonpolar_minimum_latitude()
+        )
+        data_crs = viewer.ccrs.PlateCarree()
+        reference = self._map_reference_time()
+        mlt_range = self._selected_mlt_range(show_errors=False)
+        self._apply_mlt_limits(
+            axis, mlt_range, reference, minimum_latitude, polar
+        )
+        old_artists = getattr(axis, "_exploremag_mlt_artists", [])
+        for artist in old_artists:
+            try:
+                artist.remove()
+            except Exception:
+                pass
+        old_legend = getattr(axis, "_exploremag_mlt_legend", None)
+        if old_legend is not None:
+            old_legend.remove()
+            axis._exploremag_mlt_legend = None
+        existing_legend = axis.get_legend()
+        artists = []
+        legend_handles = []
+        for mlt in self.MLT_VALUES:
+            if not self.map_mlt_meridian_vars[mlt].get():
+                continue
+            if not self._mlt_is_in_range(mlt, mlt_range):
+                continue
+            longitudes, latitudes = self._mlt_meridian_coordinates(
+                mlt, reference, minimum_latitude
+            )
+            visible_indices = self._visible_meridian_indices(
+                axis, longitudes, latitudes
+            )
+            if not len(visible_indices):
+                continue
+            line = axis.plot(
+                longitudes,
+                latitudes,
+                color=self.MLT_LINE_COLORS[mlt],
+                linewidth=2,
+                linestyle="--",
+                alpha=0.82,
+                transform=data_crs,
+                zorder=18,
+            )[0]
+            legend_handles.append(Line2D(
+                [0], [0], color=self.MLT_LINE_COLORS[mlt],
+                linestyle="--", linewidth=2, label=f"{mlt:02d} MLT",
+            ))
+            if polar:
+                label_index = int(
+                    visible_indices[np.argmin(latitudes[visible_indices])]
+                )
+            else:
+                label_index = int(
+                    visible_indices[np.argmax(latitudes[visible_indices])]
+                )
+            label = axis.annotate(
+                f"{mlt:02d} MLT",
+                xy=(float(longitudes[label_index]), float(latitudes[label_index])),
+                xycoords=data_crs._as_mpl_transform(axis),
+                xytext=(0, 5 if not polar else 2),
+                textcoords="offset points",
+                ha="center",
+                va="bottom",
+                fontsize=8,
+                fontweight="bold",
+                color=self.MLT_LINE_COLORS[mlt],
+                bbox=dict(
+                    facecolor="white", edgecolor="none", alpha=0.70, pad=1.0
+                ),
+                zorder=19,
+            )
+            artists.extend((line, label))
+        axis._exploremag_mlt_artists = artists
+        if legend_handles:
+            axis._exploremag_mlt_legend = axis.legend(
+                handles=legend_handles, loc="lower left", title="MLT",
+                fontsize=7, title_fontsize=7, framealpha=0.8,
+            )
+            if existing_legend is not None:
+                axis.add_artist(existing_legend)
+        canvas = getattr(axis.figure, "canvas", None)
+        if canvas is not None:
+            canvas.draw_idle()
+
+    def _finish_captured_maps(self, axes: list[Any]) -> None:
+        seen: set[int] = set()
+        for axis in axes:
+            if id(axis) in seen:
+                continue
+            seen.add(id(axis))
+            axis._exploremag_reference_time = self._map_reference_time()
+            recording = getattr(axis, "_exploremag_scene_recording", None)
+            if recording is not None:
+                axis._exploremag_scene_recording = False
+            try:
+                self._decorate_map_axis(axis)
+            finally:
+                if recording is not None:
+                    axis._exploremag_scene_recording = recording
+
+    def _reference_time_from_data(self, index: Optional[int] = None) -> datetime:
+        if self.data is None or not len(self.data.times):
+            return self._map_reference_time()
+        if index is None:
+            index = len(self.data.times) // 2
+        value = self.data.times[int(np.clip(index, 0, len(self.data.times) - 1))]
+        if isinstance(value, datetime):
+            return value
+        try:
+            return np.datetime64(value, "us").astype(datetime)
+        except Exception:
+            return self._map_reference_time()
+
+    @contextmanager
+    def _map_reference(self, reference: datetime):
+        previous = self._map_reference_time_override
+        self._map_reference_time_override = reference
+        try:
+            yield
+        finally:
+            self._map_reference_time_override = previous
+
+    def draw_station_map(self) -> None:
+        """Render the main station map with its independent time and projection."""
+        reference = self._station_map_reference_time()
+        with self._map_reference(reference):
+            with self._capture_map_axes(
+                polar_override=bool(self.station_map_polar_var.get())
+            ) as axes:
+                super().draw_station_map()
+                self._finish_captured_maps(axes)
+        scatter = getattr(self, "map_scatter", None)
+        if scatter is not None:
+            scatter.set_sizes(np.full(len(self.map_station_indices), 32.0))
+        self._apply_station_code_visibility()
+
+    def _create_component_map_figure(
+        self,
+        values_all_stations: np.ndarray,
+        time_index: int,
+        station_indices: np.ndarray,
+        bounds: tuple[float, float, float, float],
+        colorbar_label: str,
+        signed_values: bool,
+    ):
+        """Apply shared MLT display settings to Plot maps output."""
+        reference = self._reference_time_from_data(time_index)
+        with self._map_reference(reference):
+            with self._capture_map_axes() as axes:
+                figure = super()._create_component_map_figure(
+                    values_all_stations,
+                    time_index,
+                    station_indices,
+                    bounds,
+                    colorbar_label,
+                    signed_values,
+                )
+            self._finish_captured_maps(axes)
+        return figure
+
+    def _display_component_map(self, figure, default_name: str) -> None:
+        super()._display_component_map(figure, default_name)
+        if self._plot_windows:
+            self._install_map_window_toggle(self._plot_windows[-1], figure)
+
+    def show_ulf_onset_contour_map(self) -> None:
+        with self._map_reference(self._plot_reference_time()):
+            with self._capture_map_axes() as axes:
+                super().show_ulf_onset_contour_map()
+            self._finish_captured_maps(axes)
+
+    def show_total_ulf_wave_power_map(self, *args, **kwargs) -> None:
+        with self._map_reference(self._plot_reference_time()):
+            with self._capture_map_axes() as axes:
+                super().show_total_ulf_wave_power_map(*args, **kwargs)
+            self._finish_captured_maps(axes)
+        if axes and self._plot_windows:
+            self._install_map_window_toggle(
+                self._plot_windows[-1], axes[0].figure
+            )
+
+    def open_pi2_analysis_window(self) -> None:
+        with self._capture_map_axes() as axes:
+            super().open_pi2_analysis_window()
+        self._finish_captured_maps(axes)
+        if axes and self._plot_windows:
+            self._install_map_window_toggle(
+                self._plot_windows[-1], axes[0].figure
+            )
+
+    def _create_ulf_scalar_contour_map(self, *args, **kwargs) -> None:
+        with self._map_reference(self._plot_reference_time()):
+            with self._capture_map_axes() as axes:
+                result = super()._create_ulf_scalar_contour_map(*args, **kwargs)
+            self._finish_captured_maps(axes)
+        return result
+
+    def _build_left_panel(self, parent) -> None:
+        """Update the two existing stack-mode labels without changing layout."""
+        self._build_left_panel_v18(parent)
+        labels = {
+            "stack_dbh": "Stacked dBh, dBh/dt and R (three windows)",
+            "stack_derivative": "Stacked component dB/dt and R (four windows)",
+        }
+
+        def update(widget) -> None:
+            for child in widget.winfo_children():
+                try:
+                    mode = str(child.cget("value"))
+                except Exception:
+                    mode = ""
+                if mode in labels:
+                    child.configure(text=labels[mode])
+                update(child)
+
+        update(parent)
+
+    def create_selected_plots(self) -> None:
+        """Append an R window to the two automatic derivative-related modes."""
+        mode = self.plot_mode_var.get().strip()
+        start = len(self._automatic_stack_plots)
+        super().create_selected_plots()
+        if mode not in {"stack_dbh", "stack_derivative"} or self.data is None:
+            return
+        original_records = self._automatic_stack_plots[start:]
+        expected = 2 if mode == "stack_dbh" else 3
+        if len(original_records) != expected:
+            return
+        order = self._stack_station_order()
+        time_mask = self._selected_time_mask()
+        offset = float(self.derivative_offset_var.get())
+        self._create_r_stack_plot_window(order, offset, time_mask)
+        self._link_stack_x_axes(self._automatic_stack_plots[start:])
+
+    @staticmethod
+    def _link_stack_x_axes(records: list[dict[str, object]]) -> None:
+        """Keep the windows from one stack request at the same UTC range."""
+        axes = [record.get("axis") for record in records]
+        canvases = [record.get("canvas") for record in records]
+        busy = False
+
+        def changed(source) -> None:
+            nonlocal busy
+            if busy:
+                return
+            busy = True
+            try:
+                limits = source.get_xlim()
+                for axis, canvas in zip(axes, canvases):
+                    if axis is None or axis is source:
+                        continue
+                    axis.set_xlim(limits)
+                    if canvas is not None:
+                        canvas.draw_idle()
+            finally:
+                busy = False
+
+        for axis in axes:
+            if axis is not None:
+                axis.callbacks.connect("xlim_changed", changed)
+
+    def _create_r_stack_plot_window(
+        self, order: np.ndarray, offset: float, time_mask: np.ndarray
+    ) -> None:
+        """Create the R companion with the existing stack-window controls."""
+        if self.data is None:
+            return
+        scale, units = viewer.derivative_display(self.data)
+        plot_times = self.data.times[time_mask]
+        window = viewer.tk.Toplevel(self.root)
+        window.title("Stacked R")
+        window.geometry("1250x760")
+        window.minsize(850, 520)
+        self._plot_windows.append(window)
+        top = viewer.ttk.Frame(window, padding=4)
+        top.pack(fill=viewer.tk.X)
+        range_text = (
+            f"; {plot_times[0]:%Y-%m-%d %H:%M:%S} to "
+            f"{plot_times[-1]:%Y-%m-%d %H:%M:%S} UTC"
+        ) if len(plot_times) else ""
+        viewer.ttk.Label(
+            top,
+            text=f"R — {len(order)} stations; offset={offset:g} {units}{range_text}",
+            font=("TkDefaultFont", 10, "bold"),
+        ).pack(side=viewer.tk.LEFT)
+        figure = Figure(figsize=(13, 7), dpi=100)
+        axis = figure.add_subplot(111)
+        frame = viewer.ttk.Frame(window)
+        frame.pack(fill=viewer.tk.BOTH, expand=True)
+        cmap = mpl.colormaps["tab20"]
+        lines = []
+        for stack_index, station_index in enumerate(order):
+            full_rate = horizontal_vector_rate(
+                self.data.nez[station_index], self.data.times, scale,
+                self.data.cadence_seconds,
+            )
+            y = full_rate[time_mask].copy()
+            if offset != 0.0 and np.any(np.isfinite(y)):
+                y = y - np.nanmedian(y) + stack_index * offset
+            color = cmap((stack_index % 20) / 19 if len(order) > 1 else 0.0)
+            line = axis.plot(
+                plot_times, y, linewidth=0.8, alpha=0.86, color=color,
+                label=str(self.data.station_codes[station_index]), zorder=2,
+            )[0]
+            line._station_code = self.data.station_codes[station_index]
+            line._station_lat = self.data.glat[station_index]
+            line._station_lon = viewer.normalize_longitude(
+                self.data.glon[station_index]
+            )
+            lines.append(line)
+            finite_y = np.flatnonzero(np.isfinite(y))
+            if finite_y.size:
+                axis.text(
+                    1.003, y[finite_y[-1]], line._station_code,
+                    transform=axis.get_yaxis_transform(), color=color,
+                    fontsize=7, va="center", ha="left", clip_on=False,
+                )
+        axis.set_title(
+            f"Stacked R ({self.stack_sort_var.get().lower()}; active time range)"
+        )
+        axis.set_xlabel("Time (UTC)")
+        axis.set_ylabel(f"R ({units})")
+        axis.grid(True, alpha=0.28)
+        locator = mdates.AutoDateLocator()
+        axis.xaxis.set_major_locator(locator)
+        axis.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator))
+        figure.subplots_adjust(left=0.08, right=0.91, top=0.86, bottom=0.13)
+        onset_artists = self._draw_selected_substorm_lines(
+            axis, show_numbers=True, line_color="black",
+            line_alpha=0.85, line_zorder=0.25,
+        )
+        canvas = FigureCanvasTkAgg(figure, master=frame)
+        canvas.draw()
+        canvas.get_tk_widget().pack(fill=viewer.tk.BOTH, expand=True)
+        toolbar = NavigationToolbar2Tk(canvas, frame, pack_toolbar=False)
+        toolbar.update()
+        toolbar.pack(fill=viewer.tk.X)
+        record = {
+            "window": window, "axis": axis, "canvas": canvas,
+            "onset_artists": onset_artists,
+        }
+        self._automatic_stack_plots.append(record)
+        viewer.ttk.Button(
+            top, text="Save PNG…",
+            command=lambda: self.save_figure_png(figure, self._plot_filename("R")),
+        ).pack(side=viewer.tk.RIGHT)
+        viewer.ttk.Button(
+            top, textvariable=self.substorm_toggle_button_var,
+            command=lambda: self.toggle_substorm_marking("main"),
+        ).pack(side=viewer.tk.RIGHT, padx=(0, 5))
+
+        def close_window() -> None:
+            if window in self._plot_windows:
+                self._plot_windows.remove(window)
+            if record in self._automatic_stack_plots:
+                self._automatic_stack_plots.remove(record)
+            window.destroy()
+
+        window.protocol("WM_DELETE_WINDOW", close_window)
+        self._add_latest_stack_tick_controls(len(self._automatic_stack_plots) - 1)
+        self._align_time_series_ticks(figure)
+        self._attach_time_value_cursor(canvas, [axis])
+
+    def _transform_manual_derivative(self, mode: str) -> None:
+        self._transform_manual_derivative_v18(mode)
+        if mode != "dbhdt" or self.data is None:
+            return
+        scale, units = viewer.derivative_display(self.data)
+        all_values = []
+        original_line = None
+        for axis, plot_data, panel in zip(
+            self._manual_stack_axes, self._manual_stack_plot_data,
+            self.manual_stack_panels,
+        ):
+            station_index = int(panel.get("station_index", -1))
+            indices = np.asarray(plot_data.get("global_indices", []), dtype=int)
+            times = np.asarray(plot_data.get("plot_times", []), dtype=object)
+            if not (0 <= station_index < len(self.data.station_codes)):
+                continue
+            if not len(indices) or len(indices) != len(times):
+                continue
+            rate = horizontal_vector_rate(
+                self.data.nez[station_index], self.data.times, scale,
+                self.data.cadence_seconds,
+            )[indices]
+            axis.plot(
+                times, rate, color="tab:pink", linewidth=1.1,
+                alpha=0.95, label="R", zorder=3,
+            )
+            plot_data["r_values"] = rate
+            original_line = original_line or next(
+                (line for line in axis.get_lines()
+                 if line.get_label() == "dBh/dt"), None
+            )
+            original = np.asarray(plot_data.get("values", []), dtype=float)
+            if original.ndim == 2 and original.shape[1] >= 1:
+                plot_data["values"] = np.column_stack((original[:, 0], rate))
+                plot_data["component_symbols"] = ("dBh/dt", "R")
+                plot_data["view_mode"] = "dbhdt"
+            finite = np.concatenate((original[np.isfinite(original)], rate[np.isfinite(rate)]))
+            if finite.size:
+                all_values.append(finite)
+            station = str(panel.get("station", ""))
+            lat = float(panel.get("glat", np.nan))
+            lon = float(viewer.normalize_longitude(panel.get("glon", np.nan)))
+            axis.set_ylabel(
+                f"{station}, dBh/dt and R ({units})\n{lat:.2f}° N, {lon:.2f}° E",
+                fontsize=8,
+            )
+            axis.relim()
+            axis.autoscale_view(scalex=False, scaley=True)
+        if self.manual_equal_y_scale and all_values:
+            finite = np.concatenate(all_values)
+            low, high = float(np.min(finite)), float(np.max(finite))
+            padding = max((high - low) * 0.05, 1.0e-9)
+            for axis in self._manual_stack_axes:
+                axis.set_ylim(low - padding, high + padding)
+        for axis, panel in zip(self._manual_stack_axes, self.manual_stack_panels):
+            low, high = panel.get("ymin"), panel.get("ymax")
+            if isinstance(low, (int, float)) and isinstance(high, (int, float)):
+                if np.isfinite(low) and np.isfinite(high) and high > low:
+                    axis.set_ylim(float(low), float(high))
+        figure = self.manual_stack_figure
+        if figure is not None:
+            for legend in list(figure.legends):
+                legend.remove()
+            if original_line is not None:
+                figure.legend(
+                    handles=[
+                        Line2D([], [], color=original_line.get_color(),
+                               linestyle=original_line.get_linestyle(),
+                               linewidth=original_line.get_linewidth(),
+                               label="dBh/dt"),
+                        Line2D([], [], color="tab:pink", linewidth=1.1, label="R"),
+                    ],
+                    loc="upper center", bbox_to_anchor=(0.5, 0.995),
+                    ncol=2, frameon=False,
+                )
+        for panel_index in range(len(self._manual_stack_plot_data)):
+            self._refresh_manual_selected_point_artists(panel_index)
+
+    @staticmethod
+    def _manual_point_view_mode(point: dict[str, object]) -> str:
+        mode = str(point.get("view_mode", "components")).strip().lower()
+        return "dbhdt" if mode == "dbhdt" else (
+            "dbh" if mode == "dbh" else "components"
+        )
+
+    def _on_manual_stack_click(self, event) -> None:
+        if self.manual_stack_view_mode_var.get().strip().lower() != "dbhdt":
+            super()._on_manual_stack_click(event)
+            return
+        if not self.manual_point_selection_var.get() or event.button != 1:
+            return
+        panel_index = getattr(event.inaxes, "_manual_panel_index", None)
+        if panel_index is None:
+            return
+        panel_index = int(panel_index)
+        self._manual_last_clicked_panel_index = panel_index
+        self._select_manual_panel_in_tree(panel_index)
+        nearest = self._nearest_manual_data_point(event, panel_index)
+        if nearest is None:
+            return
+        time_index, component_index = nearest
+        panel = self.manual_stack_panels[panel_index]
+        points = panel.get("selected_points", [])
+        if not isinstance(points, list):
+            points = []
+        matching = next(
+            (index for index, point in enumerate(points)
+             if isinstance(point, dict)
+             and self._manual_point_view_mode(point) == "dbhdt"
+             and int(point.get("time_index", -1)) == time_index
+             and int(point.get("component_index", -1)) == component_index),
+            None,
+        )
+        if matching is None:
+            color_index = max(int(panel.get("next_point_color_index", 0)), 0)
+            points.append({
+                "time_index": int(time_index),
+                "component_index": int(component_index),
+                "view_mode": "dbhdt",
+                "color_index": color_index,
+                "color": self._manual_point_color(color_index),
+            })
+            panel["next_point_color_index"] = color_index + 1
+        else:
+            del points[matching]
+        panel["selected_points"] = points
+        self._refresh_manual_selected_point_artists(panel_index)
+        self._refresh_manual_stack_tree()
+        self._refresh_manual_point_selection_window()
+        if self.manual_stack_canvas is not None:
+            self.manual_stack_canvas.draw_idle()
+
+    def _refresh_manual_selected_point_artists(self, panel_index: int) -> None:
+        if not (0 <= panel_index < len(self._manual_stack_plot_data)):
+            return super()._refresh_manual_selected_point_artists(panel_index)
+        plot_data = self._manual_stack_plot_data[panel_index]
+        if plot_data.get("view_mode") != "dbhdt":
+            return super()._refresh_manual_selected_point_artists(panel_index)
+        for artist in self._manual_point_artists.get(panel_index, []):
+            try:
+                artist.remove()
+            except (ValueError, AttributeError):
+                pass
+        self._manual_point_artists[panel_index] = []
+        axis = plot_data.get("axis")
+        indices = np.asarray(plot_data.get("global_indices", []), dtype=int)
+        times = np.asarray(plot_data.get("plot_times", []), dtype=object)
+        values = np.asarray(plot_data.get("values", []), dtype=float)
+        if axis is None or values.ndim != 2:
+            return
+        lookup = {int(value): i for i, value in enumerate(indices)}
+        panel = self.manual_stack_panels[panel_index]
+        self._ensure_manual_point_colors(panel)
+        for point in self._sorted_manual_points(panel):
+            if self._manual_point_view_mode(point) != "dbhdt":
+                continue
+            row = lookup.get(int(point.get("time_index", -1)))
+            column = int(point.get("component_index", -1))
+            if row is None or not (0 <= column < values.shape[1]):
+                continue
+            value = float(values[row, column])
+            if not np.isfinite(value):
+                continue
+            marker = axis.plot(
+                [times[row]], [value], marker="o", markersize=7,
+                markerfacecolor=str(point.get("color", "#000000")),
+                markeredgecolor="black", markeredgewidth=0.9,
+                linestyle="None", zorder=9,
+            )[0]
+            self._manual_point_artists[panel_index].append(marker)
+
+    def _manual_point_display_record(
+        self, panel, point, coordinate_data, component_long_labels
+    ):
+        if self._manual_point_view_mode(point) != "dbhdt":
+            return super()._manual_point_display_record(
+                panel, point, coordinate_data, component_long_labels
+            )
+        panel_index = next(
+            (index for index, candidate in enumerate(self.manual_stack_panels)
+             if candidate is panel), None
+        )
+        if panel_index is None or panel_index >= len(self._manual_stack_plot_data):
+            return None
+        plot_data = self._manual_stack_plot_data[panel_index]
+        indices = np.asarray(plot_data.get("global_indices", []), dtype=int)
+        values = np.asarray(plot_data.get("values", []), dtype=float)
+        column = int(point.get("component_index", -1))
+        time_index = int(point.get("time_index", -1))
+        station_index = int(panel.get("station_index", -1))
+        if not (0 <= column <= 1 and 0 <= time_index < len(self.data.times)
+                and 0 <= station_index < len(self.data.station_codes)):
+            return None
+        rows = np.flatnonzero(indices == time_index)
+        if (plot_data.get("view_mode") == "dbhdt" and rows.size
+                and values.ndim == 2 and column < values.shape[1]):
+            value = float(values[rows[0], column])
+        else:
+            scale, _units = viewer.derivative_display(self.data)
+            if column == 0:
+                dbh = (self.data.dbh[station_index] if self.data.dbh is not None
+                       else viewer.calculate_dbh(self.data.nez[station_index]))
+                value = float(viewer.finite_time_derivative(
+                    dbh, self.data.times, scale
+                )[time_index])
+            else:
+                value = float(horizontal_vector_rate(
+                    self.data.nez[station_index], self.data.times, scale,
+                    self.data.cadence_seconds,
+                )[time_index])
+        if not np.isfinite(value):
+            return None
+        time_value = self.data.times[int(point["time_index"])]
+        _scale, units = viewer.derivative_display(self.data)
+        label = "dBh/dt" if column == 0 else "R"
+        return (
+            str(point.get("color", "#000000")),
+            f"{label}, {time_value:%Y-%m-%d %H:%M:%S} UTC, {value:.3f} {units}",
+        )
 
 
 def main(argv: Optional[list[str]] = None) -> int:

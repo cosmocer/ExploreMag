@@ -83,8 +83,12 @@ from matplotlib.dates import (
     date2num,
 )
 from matplotlib.figure import Figure
+from matplotlib import rcParams
 from matplotlib.ticker import NullLocator
 from netCDF4 import Dataset, num2date
+
+# Time-series legends are intentionally unboxed throughout the application.
+rcParams["legend.frameon"] = False
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -319,6 +323,7 @@ SUBSTORM_TECHNIQUES = (
 
 # Prefixes used for source-aware onset labels in tables and plots.
 SUBSTORM_SOURCE_PREFIXES = {
+    "manual": "M",
     "newell": "N",
     "forsyth": "F",
     "frey": "I",
@@ -717,6 +722,7 @@ def geographic_filter(
 ) -> list[str]:
     """Filter inventory stations by latitude and longitude, including wrap boxes."""
     lat_lo, lat_hi = sorted((lat_min, lat_max))
+    full_longitude_range = abs(float(lon_east) - float(lon_west)) >= 360.0
     lon_west = float(normalize_longitude(lon_west))
     lon_east = float(normalize_longitude(lon_east))
 
@@ -729,7 +735,9 @@ def geographic_filter(
             continue
 
         lon = float(normalize_longitude(meta.glon))
-        if lon_west <= lon_east:
+        if full_longitude_range:
+            in_lon = True
+        elif lon_west <= lon_east:
             in_lon = lon_west <= lon <= lon_east
         else:
             # Geographic box crosses ±180 degrees.
@@ -1391,6 +1399,7 @@ def save_to_netcdf(
     geographic_bounds: Optional[tuple[float, float, float, float]] = None,
     requested_high_resolution: bool = False,
     max_gap_seconds: float = 5.0,
+    clean_vectors: bool = True,
 ) -> None:
     """
     Save downloaded station vectors in one NetCDF file.
@@ -1493,12 +1502,14 @@ def save_to_netcdf(
             time_steps = np.diff(np.unique(finite_times))
             time_steps = time_steps[time_steps > 0]
             cadence = float(np.median(time_steps)) if len(time_steps) else 1.0
-            station_nez = clean_magnetic_vectors(
-                station_nez, cadence, max_gap_seconds=max_gap_seconds
-            )
-            station_geo = clean_magnetic_vectors(
-                station_geo, cadence, max_gap_seconds=max_gap_seconds
-            )
+            if clean_vectors:
+                # Preserve the historical writer policy for existing callers.
+                station_nez = clean_magnetic_vectors(
+                    station_nez, cadence, max_gap_seconds=max_gap_seconds
+                )
+                station_geo = clean_magnetic_vectors(
+                    station_geo, cadence, max_gap_seconds=max_gap_seconds
+                )
             for source_index, timestamp in enumerate(station_times):
                 target_index = time_lookup.get(timestamp)
                 if target_index is None:
@@ -1542,7 +1553,7 @@ def save_to_netcdf(
             ds.request_longitude_east = float(lon_east)
 
 
-def _read_custom_supermag_blocks(path: str) -> tuple[
+def _read_custom_supermag_blocks(path: str, clean_vectors: bool = True) -> tuple[
     dict[str, dict[str, np.ndarray]], dict[str, StationMetadata]
 ]:
     """Read a SuperMAG custom block/vector NetCDF product into station series."""
@@ -1624,12 +1635,12 @@ def _read_custom_supermag_blocks(path: str) -> tuple[
         custom_gap_limit = 5.0 - 1.0e-6
         all_data[code] = {
             "tval": station_time,
-            "nez": clean_magnetic_vectors(
+            "nez": (clean_magnetic_vectors(
                 station_nez, cadence, max_gap_seconds=custom_gap_limit
-            ),
-            "geo": clean_magnetic_vectors(
+            ) if clean_vectors else station_nez),
+            "geo": (clean_magnetic_vectors(
                 station_geo, cadence, max_gap_seconds=custom_gap_limit
-            ),
+            ) if clean_vectors else station_geo),
             "median_cadence_seconds": cadence,
         }
         lat = arrays["glat"][rows, columns]
@@ -1644,9 +1655,13 @@ def _read_custom_supermag_blocks(path: str) -> tuple[
     return all_data, metadata
 
 
-def convert_custom_supermag_netcdf(source_path: str, output_path: str) -> str:
+def convert_custom_supermag_netcdf(
+    source_path: str, output_path: str, clean_vectors: bool = True
+) -> str:
     """Convert a SuperMAG custom block/vector file to the suite NetCDF schema."""
-    all_data, metadata = _read_custom_supermag_blocks(source_path)
+    all_data, metadata = _read_custom_supermag_blocks(
+        source_path, clean_vectors=clean_vectors
+    )
     cadences = np.asarray(
         [item.get("median_cadence_seconds", np.nan) for item in all_data.values()],
         dtype=float,
@@ -1673,6 +1688,7 @@ def convert_custom_supermag_netcdf(source_path: str, output_path: str) -> str:
         metadata,
         requested_high_resolution=True,
         max_gap_seconds=5.0 - 1.0e-6,
+        clean_vectors=clean_vectors,
     )
     with Dataset(output_path, "a") as ds:
         ds.source = "Converted SuperMAG custom NetCDF product"
@@ -2008,16 +2024,16 @@ class SuperMAGDownloadViewer:
     # ----- UI construction -------------------------------------------------
 
     def _make_variables(self) -> None:
-        self.logon_var = tk.StringVar(value="logon_name")
+        self.logon_var = tk.StringVar(value="supermag_logon")
         self.metadata_file_var = tk.StringVar(value="")
-        self.start_date_var = tk.StringVar(value="YYYY-MM-DD")
-        self.start_time_var = tk.StringVar(value="HH:mm")
-        self.end_date_var = tk.StringVar(value="YYYY-MM-DD")
-        self.end_time_var = tk.StringVar(value="HH:mm")
-        self.lat_min_var = tk.StringVar(value="lat_min")
-        self.lat_max_var = tk.StringVar(value="lat_max")
-        self.lon_west_var = tk.StringVar(value="lon_west")
-        self.lon_east_var = tk.StringVar(value="lon_east")
+        self.start_date_var = tk.StringVar(value="yyyy-mm-dd")
+        self.start_time_var = tk.StringVar(value="HH:MM")
+        self.end_date_var = tk.StringVar(value="yyyy-mm-dd")
+        self.end_time_var = tk.StringVar(value="HH:MM")
+        self.lat_min_var = tk.StringVar(value="latmin")
+        self.lat_max_var = tk.StringVar(value="latmax")
+        self.lon_west_var = tk.StringVar(value="lonW")
+        self.lon_east_var = tk.StringVar(value="lonE")
         self.output_file_var = tk.StringVar(value=self._default_output_filename())
         self.high_resolution_var = tk.BooleanVar(value=False)
 
@@ -2068,6 +2084,7 @@ class SuperMAGDownloadViewer:
         self.substorm_results_tree: Optional[ttk.Treeview] = None
         self.substorm_start_var = tk.StringVar(value="")
         self.substorm_end_var = tk.StringVar(value="")
+        self.substorm_manual_time_var = tk.StringVar(value="")
         self.substorm_status_var = tk.StringVar(value="")
         self.substorm_toggle_button_var = tk.StringVar(value="Mark substorm onset")
         self._substorm_search_results: list[SubstormEvent] = []
@@ -2781,7 +2798,7 @@ class SuperMAGDownloadViewer:
         right = ttk.Frame(window, padding=(4, 0, 8, 8))
         right.grid(row=1, column=1, sticky="nsew", pady=(0, 8))
         right.columnconfigure(0, weight=1)
-        right.rowconfigure(1, weight=1)
+        right.rowconfigure(2, weight=1)
 
         search_frame = ttk.LabelFrame(right, text="Download time range (UTC)", padding=6)
         search_frame.grid(row=0, column=0, sticky="ew", pady=(0, 6))
@@ -2810,8 +2827,26 @@ class SuperMAGDownloadViewer:
             search_frame, text="Format: YYYY-MM-DD HH:mm:SS", foreground="#555555"
         ).grid(row=1, column=0, columnspan=6, sticky="w", pady=(3, 0))
 
+        manual_frame = ttk.LabelFrame(right, text="Manual onset (UTC)", padding=6)
+        manual_frame.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        manual_frame.columnconfigure(1, weight=1)
+        ttk.Label(manual_frame, text="Onset time").grid(row=0, column=0, sticky="w")
+        manual_entry = ttk.Entry(
+            manual_frame, textvariable=self.substorm_manual_time_var, width=24
+        )
+        manual_entry.grid(row=0, column=1, sticky="ew", padx=(4, 8))
+        ttk.Button(
+            manual_frame, text="Add manual onset", command=self.add_manual_substorm_onset
+        ).grid(row=0, column=2, sticky="ew")
+        ttk.Label(
+            manual_frame,
+            text="Only the time is required; location fields are intentionally optional.",
+            foreground="#555555",
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(3, 0))
+        manual_entry.bind("<Return>", lambda _event: self.add_manual_substorm_onset())
+
         results_frame = ttk.LabelFrame(right, text="Downloaded substorm records", padding=6)
-        results_frame.grid(row=1, column=0, sticky="nsew")
+        results_frame.grid(row=2, column=0, sticky="nsew")
         results_frame.columnconfigure(0, weight=1)
         results_frame.rowconfigure(0, weight=1)
 
@@ -2862,7 +2897,7 @@ class SuperMAGDownloadViewer:
         results_scroll.grid(row=0, column=1, sticky="ns")
 
         ttk.Label(right, textvariable=self.substorm_status_var, foreground="#555555").grid(
-            row=2, column=0, sticky="w", pady=(4, 0)
+            row=3, column=0, sticky="w", pady=(4, 0)
         )
 
         bottom = ttk.Frame(window, padding=(8, 0, 8, 8))
@@ -2923,6 +2958,7 @@ class SuperMAGDownloadViewer:
         """Normalize source names/codes to one of the five supported lists."""
         text = str(source).strip().lower()
         aliases = (
+            ("manual", ("manual",)),
             ("newell", ("newell",)),
             ("forsyth", ("forsyth", "sophie")),
             ("frey", ("frey", "image-fuv", "image_fuv", "image fuv")),
@@ -2933,6 +2969,24 @@ class SuperMAGDownloadViewer:
             if text == category or any(token in text for token in tokens):
                 return category
         return text or "unknown"
+
+    def add_manual_substorm_onset(self) -> None:
+        """Add a time-only onset to the shared onset table."""
+        value = self.substorm_manual_time_var.get().strip()
+        try:
+            onset = datetime.strptime(value, MANUAL_TIME_FORMAT)
+        except ValueError:
+            messagebox.showerror(
+                "Manual onset", "Enter the onset as YYYY-MM-DD HH:mm:SS."
+            )
+            return
+        added = self._merge_substorm_results(
+            [SubstormEvent(onset=onset, source="Manual")]
+        )
+        self.substorm_manual_time_var.set("")
+        self.substorm_status_var.set(
+            "Added manual onset." if added else "That manual onset is already displayed."
+        )
 
     def _substorm_event_label_map(
         self, events: Iterable[SubstormEvent]
@@ -3579,7 +3633,7 @@ class SuperMAGDownloadViewer:
                 )
 
             self._thread_status("Writing NetCDF file…", 92.0)
-            save_to_netcdf(
+            self._save_downloaded_data(
                 all_data,
                 output_path,
                 metadata,
@@ -3629,6 +3683,10 @@ class SuperMAGDownloadViewer:
                 0,
                 lambda text=user_message: self._download_failed(text),
             )
+
+    def _save_downloaded_data(self, *args, **kwargs) -> None:
+        """Save a download; subclasses may select an initial QC policy."""
+        save_to_netcdf(*args, **kwargs)
 
     def _thread_status(self, text: str, percent: float) -> None:
         self.root.after(0, lambda: self.status_var.set(text))
@@ -4436,8 +4494,11 @@ class SuperMAGDownloadViewer:
             ax.legend(
                 primary_handles + dbh_handles,
                 primary_labels + dbh_labels,
-                loc="upper right",
-                fontsize=8,
+                loc="lower center",
+                bbox_to_anchor=(0.5, 1.01),
+                ncol=4,
+                fontsize=ax.yaxis.label.get_size(),
+                frameon=False,
             )
 
             locator = AutoDateLocator()
@@ -5710,7 +5771,7 @@ class SuperMAGDownloadViewer:
                     )
                 ax.legend(
                     loc="upper right",
-                    fontsize=7,
+                    fontsize=ax.yaxis.label.get_size(),
                     ncol=1 if dbh_view else max(1, len(line_specs)),
                 )
 

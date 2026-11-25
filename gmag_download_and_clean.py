@@ -127,7 +127,7 @@ from scipy import signal
 # Defaults
 # =============================================================================
 
-PROJECT_DIR = Path("/home/ceren/Documents/GitHub/substorm_analysis/gmag_data_download_2Hz")
+PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_OUTPUT = PROJECT_DIR / "gmag_data_download.nc"
 
 DEFAULT_START = "2010-02-16 07:00:00"
@@ -165,6 +165,10 @@ DEFAULT_ZERO_DROPOUT_THRESHOLD_NT = 1.0
 # Longer runs are preserved because they are more likely to be real
 # storm/substorm magnetic variations than isolated bad samples.
 DEFAULT_MAX_DESPIKE_DURATION_SECONDS = 2.0
+
+# Opt in from ExploreMag's isolated GMAG worker. The legacy default keeps
+# older application versions' short-transient classification unchanged.
+STRICT_SPIKE_DURATION = False
 
 DEFAULT_PI2_MIN_PERIOD_SECONDS = 40.0
 DEFAULT_PI2_MAX_PERIOD_SECONDS = 150.0
@@ -1886,14 +1890,23 @@ def _split_mask_by_run_duration(
 
     valid_index = pd.DatetimeIndex(mask.index)
     if len(valid_index) >= 2:
-        diffs = np.diff(valid_index.asi8).astype(float) / 1.0e9
+        if STRICT_SPIKE_DURATION:
+            # pandas can store datetime64 in microseconds as well as
+            # nanoseconds; Timedelta arithmetic uses the actual unit.
+            diffs = np.asarray(
+                (valid_index[1:] - valid_index[:-1]).total_seconds(),
+                dtype=float,
+            )
+        else:
+            diffs = np.diff(valid_index.asi8).astype(float) / 1.0e9
         diffs = diffs[np.isfinite(diffs) & (diffs > 0)]
         cadence_seconds = float(np.nanmedian(diffs)) if diffs.size else 1.0
     else:
         cadence_seconds = 1.0
 
     max_samples = max(
-        1, int(np.floor(max_duration_seconds / cadence_seconds + 1.0e-9))
+        0 if STRICT_SPIKE_DURATION else 1,
+        int(np.floor(max_duration_seconds / cadence_seconds + 1.0e-9)),
     )
     values = mask.to_numpy(dtype=bool)
     grouped = values.copy()
