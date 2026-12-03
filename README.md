@@ -75,13 +75,13 @@ with the remaining dependencies; a separate manual clone is not needed.
 ## Running ExploreMag
 
 ```bash
-python ExploreMag_v2.py
+python ExploreMag.py
 ```
 
 An existing supported file can be opened at startup:
 
 ```bash
-python ExploreMag_v2.py path/to/magnetic_data.nc
+python ExploreMag.py path/to/magnetic_data.nc
 ```
 
 Supported input includes suite-format NetCDF, native-cadence GMAG NetCDF4
