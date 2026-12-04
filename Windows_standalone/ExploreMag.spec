@@ -16,6 +16,7 @@ datas = [
 ]
 datas += collect_data_files("cartopy", include_py_files=False)
 datas += collect_data_files("ppigrf", include_py_files=False)
+datas += collect_data_files("cdflib", include_py_files=False)
 
 a = Analysis(
     [str(standalone / "launcher.py")],
