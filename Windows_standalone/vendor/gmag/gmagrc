@@ -1,0 +1,5 @@
+[DEFAULT]
+data_dir = ~/.gmag/data
+ca_http = http://data.carisma.ca/
+im_http = https://space.fmi.fi/image/www/data_download.php?
+th_http = http://themis.ssl.berkeley.edu/data/themis/

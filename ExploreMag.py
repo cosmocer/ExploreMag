@@ -71,9 +71,14 @@ class _UTCMinuteLocator(mdates.DateLocator):
         return self.tick_values(left, right)
 
 
-_APPLICATION_ROOT = Path(__file__).resolve().parent
-if str(_APPLICATION_ROOT) not in sys.path:
-    sys.path.insert(0, str(_APPLICATION_ROOT))
+_RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+_APPLICATION_ROOT = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent
+)
+if str(_RESOURCE_ROOT) not in sys.path:
+    sys.path.insert(0, str(_RESOURCE_ROOT))
 
 
 def _bounded_themis_download(url: str, out: Optional[str] = None, bar=None) -> str:
@@ -1079,7 +1084,7 @@ class _GroundAnalysis(viewer.SuperMAGDownloadViewer):
 
         # The station catalogue ships with exploremag and is always resolved
         # relative to this source file, independent of the launch directory.
-        metadata_path = _APPLICATION_ROOT / "20250712-supermag-stations.txt"
+        metadata_path = _RESOURCE_ROOT / "20250712-supermag-stations.txt"
         self.metadata_file_var.set(str(metadata_path))
 
         # Remove the inherited metadata chooser and obsolete high-resolution
@@ -1455,14 +1460,17 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
         process: Optional[subprocess.Popen[str]] = None
         output_tail: list[str] = []
         try:
-            command = [
-                sys.executable,
-                "-u",
-                "-c",
-                self._gmag_worker_bootstrap(),
-                str(Path(__file__).resolve()),
-                *argv,
-            ]
+            if getattr(sys, "frozen", False):
+                command = [sys.executable, "--gmag-worker", *argv]
+            else:
+                command = [
+                    sys.executable,
+                    "-u",
+                    "-c",
+                    self._gmag_worker_bootstrap(),
+                    str(Path(__file__).resolve()),
+                    *argv,
+                ]
             environment = os.environ.copy()
             environment["PYTHONUNBUFFERED"] = "1"
             context = getattr(self, "_combined_download_context", None)
@@ -19782,6 +19790,17 @@ class ExploreMagAnalyzer(_CachedSolarData):
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv and argv[0] == "--gmag-worker":
+        _install_gmag_runtime_compatibility()
+        gmag_downloader.load_station_catalogue = _load_gmag_station_catalogue_compat
+        gmag_downloader.STRICT_SPIKE_DURATION = True
+        if os.environ.get("EXPLOREMAG_COMBINED_GMAG") == "1":
+            from gmag.arrays import themis
+            themis.wget.download = _bounded_themis_download
+            print("[Combined] Bounded THEMIS file requests enabled (30 s read, 180 s file)", flush=True)
+        return gmag_downloader.main(argv[1:])
     args = viewer.parse_arguments(argv)
     app = ExploreMagAnalyzer(initial_file=args.data_file)
     app.run()

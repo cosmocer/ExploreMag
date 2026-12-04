@@ -1,0 +1,12 @@
+numpy
+pandas
+matplotlib
+scipy
+netCDF4
+cartopy
+mplcursors
+ppigrf
+cdflib>=1.0.4
+requests
+wget
+pyinstaller>=6.16,<7
