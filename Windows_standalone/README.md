@@ -21,6 +21,7 @@ vendored GMAG, and `dist/ExploreMag/_internal` layout are retained.
 
    ```powershell
    py -3.11 --version
+   Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
    Unblock-File .\build.ps1
    .\build.ps1
    ```
