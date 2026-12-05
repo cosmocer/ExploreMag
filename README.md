@@ -156,7 +156,7 @@ magnetospheric event for the first time.
 3. **Download or open the file.** Confirm the loaded filename, station count,
    time range, and map coverage. Read the GMAG station report when available.
 4. **Inspect raw components first.** Select one station near the event region,
-   choose **Single selected station**, and scan N/E/Z or X/Y/Z plus dBh. Look
+   choose **Single selected station**, and scan dN/dE/dZ or dX/dY/dZ plus dBh. Look
    for fill values, flat lines, steps, spikes, clipping, and remaining gaps.
 5. **Compare stations.** Select stations spanning latitude and longitude. Use
    component, dB/dt, and dBh stacks to compare onset timing, phase, amplitude,
@@ -292,7 +292,7 @@ downloads also apply the suite's cleaning before saving.
 
 The processing sequence is:
 
-1. Decode timestamps and N/E/Z components and mask fill, sentinel, invalid,
+1. Decode timestamps and dN/dE/dZ components and mask fill, sentinel, invalid,
    and physically implausible values.
 2. Detect isolated instrumental spikes with rolling-median/MAD tests. A spike
    found in any component is treated as a three-component vector event.
@@ -386,7 +386,7 @@ Pc, and total-ULF tools unless their own dialog provides separate fields.
 
 | Plot option | Result | Best first use | Important considerations |
 | --- | --- | --- | --- |
-| **Single selected station** | Embedded N/E/Z or X/Y/Z traces with dBh | Inspect quality and identify candidate event times | dBh always uses NEZ horizontal components |
+| **Single selected station** | Embedded dN/dE/dZ or dX/dY/dZ traces with dBh | Inspect quality and identify candidate event times | dBh always uses NEZ horizontal components |
 | **Stacked components** | Three windows, one per component | Compare timing and morphology across stations | A positive offset median-centers and vertically shifts each trace |
 | **Stacked component dB/dt** | Three derivative windows in cadence-aware nT/sec or nT/min units | Highlight rapid changes and possible onsets | Derivatives amplify noise and do not bridge missing runs |
 | **Stacked dBh and dBh/dt** | Horizontal magnitude and derivative stacks | Compare disturbance strength independently of horizontal direction | dBh is nonnegative; it loses vector direction |
