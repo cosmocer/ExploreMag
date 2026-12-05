@@ -1,118 +1,127 @@
-# Installing Python 3.11 on Windows for ExploreMag
+# Building ExploreMag for Windows
 
-These instructions prepare a Windows computer to build ExploreMag from the `Windows_standalone` directory:
+Use **64-bit x64 CPython 3.11 on Windows 10/11**. No C/C++ compiler,
+Visual Studio Build Tools, Conda, or separately installed scientific libraries
+are needed. Python is required only on the build computer. Recipients run the
+unzipped application without installing Python or Python dependencies.
 
-https://github.com/cosmocer/ExploreMag/tree/main/Windows_standalone
+Build from the complete repository checkout. Keep `ExploreMag.py`,
+`mag_viewer.py`, `gmag_download_and_clean.py`, the station catalogue, and
+`Windows_standalone` together. The existing PyInstaller spec, launcher,
+vendored GMAG, and `dist/ExploreMag/_internal` layout are retained.
 
-Build from the complete current repository checkout. The Windows spec imports
-`ExploreMag.py`, `mag_viewer.py`, and `gmag_download_and_clean.py` from the
-repository root, plus the GMAG source in `Windows_standalone/vendor/gmag`.
-Keep those files together when copying the checkout to Windows; editing or
-building only the `Windows_standalone` folder will miss shared source changes.
+## Build
 
-## 1. Download Python 3.11
+1. Install [Python 3.11.9 for Windows x64](https://www.python.org/downloads/release/python-3119/)
+   (`python-3.11.9-amd64.exe`). Include the Python launcher and Tcl/Tk support;
+   enable the long-path option when offered. Use the same Python patch release
+   when reproducing a release. ARM64 and 32-bit Python are unsupported.
+2. Download/extract the complete repository, including `Windows_standalone/wheels`.
+3. Open PowerShell in `Windows_standalone` and run:
 
-Download the 64-bit Windows installer for Python 3.11.9 from the official Python website:
+   ```powershell
+   py -3.11 --version
+   Unblock-File .\build.ps1
+   .\build.ps1
+   ```
 
-https://www.python.org/downloads/release/python-3119/
+For a clean rebuild, rename any existing `.venv` directory first. The script
+creates `.venv`, checks the interpreter, installs the pinned, hash-verified
+requirements, runs `pip check` and a native AACGM conversion, prepares offline
+map data, and invokes the existing PyInstaller spec. It then runs the packaged
+`--self-test` and `--gmag-worker --help` checks before creating
+`dist\ExploreMag-Windows.zip`. Activation of the virtual environment is optional.
+Do not run an unpinned `pip install --upgrade` before building.
 
-Under **Files**, select **Windows installer (64-bit)** (`python-3.11.9-amd64.exe`). Python 3.11.9 was the last Python 3.11 release to provide the traditional Windows installer.
-
-For a reproducible build, use Python 3.11 rather than assuming newer Python versions are compatible with all ExploreMag dependencies.
-
-## 2. Install Python
-
-1. Run `python-3.11.9-amd64.exe`.
-2. Check **Add python.exe to PATH** on the first installer screen.
-3. Leave the Python launcher option enabled if offered.
-4. Click **Install Now**.
-5. At the end, click **Disable path length limit** if offered.
-
-## 3. Verify the installation
-
-Open **Command Prompt** (`cmd`) from the Windows Start menu and run:
-
-```bat
-py -3.11 --version
-py -3.11 -m pip --version
-```
-
-The first command should report `Python 3.11.9`. The `py -3.11` launcher selects Python 3.11 even if other Python versions are installed.
-
-## 4. Download ExploreMag
-
-Open the repository:
-
-https://github.com/cosmocer/ExploreMag
-
-Choose **Code > Download ZIP** and extract the ZIP. For example, if the extracted folder is `C:\ExploreMag\ExploreMag-main`, open Command Prompt and run:
-
-```bat
-cd /d C:\ExploreMag\ExploreMag-main\Windows_standalone
-```
-
-Change this path if you extracted the repository elsewhere.
-
-## 5. Create a virtual environment
-
-From the `Windows_standalone` directory, run:
+To inspect dependency installation separately, use Command Prompt from this
+same directory:
 
 ```bat
 py -3.11 -m venv .venv
-.venv\Scripts\activate.bat
-python -m pip install --upgrade pip
+.venv\Scripts\python.exe -m pip install -r requirements-build.txt
+.venv\Scripts\python.exe -m pip check
 ```
 
-The command prompt should now begin with `(.venv)`.
+The requirements file enables `--only-binary=:all:`, `--require-hashes`, and the
+local `wheels` directory. All direct and transitive dependencies, including pip,
+setuptools, PyInstaller, its hooks, and Windows-only dependencies, have exact
+versions and wheel hashes. Other wheels come from PyPI. Missing/incompatible
+wheels cause an error instead of a source compilation attempt. Internet access
+is needed for those downloads and initial Cartopy map preparation.
 
-If the build instructions specify a requirements file in the current directory, install it with:
+## Run and validate the standalone package
 
-```bat
-python -m pip install -r requirements-build.txt
-```
+Extract the **whole** ZIP and run `ExploreMag\ExploreMag.exe`. Keep its
+`_internal` folder intact: it contains the embedded Python runtime, native
+libraries, coefficients, station catalogues, and offline map data. The console
+shows download progress and errors. GMAG downloads use `~\.gmag\data`; an
+existing `~\.gmag\gmagrc` takes precedence. Magnetometer downloads need internet;
+local files can be opened offline.
 
-### Using PowerShell instead of Command Prompt
-
-The virtual-environment activation command is different in PowerShell:
+Before distributing a rebuilt ZIP, test it on a clean Windows 10/11 x64 machine
+or VM with no Python, compilers, or development environment installed:
 
 ```powershell
-.\.venv\Scripts\Activate.ps1
+.\ExploreMag\ExploreMag.exe --self-test
+.\ExploreMag\ExploreMag.exe --gmag-worker --help
+.\ExploreMag\ExploreMag.exe
 ```
 
-If activation is blocked by PowerShell's execution policy, use Command Prompt and `activate.bat` instead. You can also execute virtual-environment tools without activating it, for example:
+Both checks must exit successfully. Also open a local data file, view a map with
+MLT meridians, and exercise a GMAG download. The existing packaged self-test
+checks AACGM meridians, offline maps, IGRF, NetCDF/CDF, and station resources.
+PyInstaller bundles the Python runtime and required extension libraries; this
+clean-machine check is the final verification that no external runtime install
+is needed. Windows executables and these runtime checks cannot be produced or
+executed by this Linux preparation alone.
+
+## Why a clean build started requesting a compiler
+
+The initial Windows packaging commit `cf6fc73` did not list AACGM. Commit
+`d3e5447` added `aacgmv2==2.6.3`, AACGM data/metadata collection in the spec,
+and a packaged test requiring working AACGM meridians. Later commit `efbacef`
+did not change the dependency requirements or build script. Thus the dependency
+addition predates the most recent updates; the failure is reproducible from a
+clean environment, rather than evidence of a recent PyInstaller redesign.
+
+[PyPI's AACGM 2.6.3 release](https://pypi.org/project/aacgmv2/2.6.3/#files)
+provides a source archive and a macOS CPython 3.9 wheel, with no Windows wheel.
+A clean Windows installation therefore tried to compile its C extension.
+A successful existing environment could already contain the extension or a
+cached wheel; the repository does not record how that environment was created.
+Unpinned dependencies also allowed unrelated version drift.
+
+The repair includes a Windows CPython 3.11 x64 AACGM 2.6.3 wheel using the
+**unchanged extension from ExploreMag's own published Windows release** and
+matching upstream Python code and coefficients. No numerical implementation or
+AACGM version was changed. A universal wheel for the pure Python `wget==3.2`
+source-only release is also included so the entire installation can forbid
+source builds. See [wheel provenance and regeneration](wheels/README.md).
+
+## Maintainer preparation from Linux
+
+The two exceptional wheels are already included; ordinary Windows builders do
+not need to regenerate them. `prepare_wheels.py` can reproduce them using only
+the Python standard library and the hash-verified original artifacts documented
+in `wheels/README.md`.
+
+To prefetch all pinned Windows wheels on Linux for transfer to a build computer:
+
+```bash
+cd Windows_standalone
+python3 -m pip download --only-binary=:all: --platform win_amd64 \
+  --python-version 3.11 --implementation cp --abi cp311 \
+  -r requirements-build.txt --dest build/wheelhouse
+```
+
+On Windows, install from that transferred wheelhouse with:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip --version
+.\.venv\Scripts\python.exe -m pip install --no-index --find-links=build/wheelhouse -r requirements-build.txt
 ```
 
--------------------------------------------------
-
-Then run in PowerShell:
-
-```powershell
-Unblock-File .\build.ps1
-.\build.ps1
-```
-
-To run the source regression tests before packaging, run this from the
-repository root after creating the virtual environment:
-
-```powershell
-.\Windows_standalone\.venv\Scripts\python.exe -m unittest discover -s tests -p 'test*.py'
-```
-
-The script creates `dist\ExploreMag-Windows.zip` and verifies the packaged
-imports, station catalogues, and GMAG worker. Unzip the whole archive and run
-`ExploreMag\ExploreMag.exe`. Keep the `ExploreMag` folder intact; the executable
-uses files in its `_internal` directory. The app opens a console window for
-download progress and errors.
-
-This build includes GMAG source under `vendor\gmag` and its license in
-`vendor\GMAG_LICENSE.md`. GMAG downloads use the packaged default configuration,
-which stores downloaded data in the user's `~\.gmag\data` folder. An existing
-`~\.gmag\gmagrc` takes precedence. Network access remains necessary to download
-magnetometer data; local files can be opened offline.
-
-Build artifacts are generated on Windows because PyInstaller cannot create a
-Windows executable on Linux. The build requires internet access to install the
-Python dependencies. It does not install GMAG from pip or GitHub.
+The normal build script still prepares map data and requires access to the map
+source unless those data are already present. Updating dependencies requires
+regenerating wheel hashes, checking Windows environment markers, and repeating
+the packaged and clean-machine checks. Do not replace a missing Windows wheel
+with a renamed Linux/macOS wheel.

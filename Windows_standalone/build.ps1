@@ -10,10 +10,14 @@ if ($python) {
 if ($LASTEXITCODE -ne 0) { throw 'Could not create a Python virtual environment.' }
 
 $venvPython = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
-& $venvPython -m pip install --upgrade pip
-if ($LASTEXITCODE -ne 0) { throw 'Could not upgrade pip.' }
+& $venvPython -c "import platform, struct, sys; assert sys.platform == 'win32' and sys.version_info[:2] == (3, 11) and struct.calcsize('P') == 8 and platform.machine().upper() in ('AMD64', 'X86_64'), 'Use Windows x64 CPython 3.11 (not ARM64 or 32-bit Python).'"
+if ($LASTEXITCODE -ne 0) { throw 'Unsupported build interpreter.' }
 & $venvPython -m pip install -r requirements-build.txt
 if ($LASTEXITCODE -ne 0) { throw 'Could not install build dependencies.' }
+& $venvPython -m pip check
+if ($LASTEXITCODE -ne 0) { throw 'Incompatible build dependencies.' }
+& $venvPython -c "from datetime import datetime; import aacgmv2; from aacgmv2 import _aacgmv2; assert aacgmv2.__version__ == '2.6.3'; print('AACGM Windows extension:', _aacgmv2.__file__); print(aacgmv2.convert_latlon(60, -100, 0, datetime(2024, 5, 12)))"
+if ($LASTEXITCODE -ne 0) { throw 'Precompiled AACGM dependency check failed.' }
 & $venvPython windows_map_data.py
 if ($LASTEXITCODE -ne 0) { throw 'Could not prepare offline map data.' }
 & $venvPython -m PyInstaller --noconfirm --clean ExploreMag.spec
