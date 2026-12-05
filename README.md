@@ -44,6 +44,10 @@ The latest program is `ExploreMag_v2.py`. Keep it in the same directory as:
 
 ## Installation
 
+[**Download ExploreMag for Windows (.zip)**](https://github.com/cosmocer/ExploreMag/releases/download/windows-2026-12-05/ExploreMag-Windows.zip)
+
+Extract the entire ZIP and run `ExploreMag.exe` from the extracted folder.
+
 On Ubuntu, install Tkinter and create a virtual environment:
 
 ```bash
