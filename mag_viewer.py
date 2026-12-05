@@ -79,7 +79,6 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolb
 from matplotlib.dates import (
     AutoDateLocator,
     ConciseDateFormatter,
-    DateFormatter,
     date2num,
 )
 from matplotlib.figure import Figure
@@ -285,6 +284,88 @@ try:
     HAS_MPLCURSORS = True
 except ImportError:
     HAS_MPLCURSORS = False
+
+
+def attach_stack_station_hover(lines, units: str):
+    """Show a snapped station label and independent full-height time reference."""
+    if not HAS_MPLCURSORS or not lines:
+        return None
+    axis = lines[0].axes
+    reference = getattr(axis, "_station_time_reference_line", None)
+    if reference is None or reference not in axis.lines:
+        limits = axis.get_xlim()
+        reference = axis.axvline(
+            0.5 * (limits[0] + limits[1]),
+            color="black", linewidth=0.8, linestyle="--", alpha=0.65,
+            visible=False, label="_cursor", zorder=100,
+        )
+        axis.set_xlim(limits)
+        axis._station_time_reference_line = reference
+    cursor = mplcursors.cursor(lines, hover=True, multiple=False)
+    active = {"selection": None}
+
+    def hide_reference(_event=None):
+        active["selection"] = None
+        if reference.get_visible():
+            reference.set_visible(False)
+            axis.figure.canvas.draw_idle()
+
+    axis.figure.canvas.mpl_connect("figure_leave_event", hide_reference)
+
+    @cursor.connect("add")
+    def on_add(selection):
+        line = selection.artist
+        times = np.asarray(line.get_xdata())
+        plotted = np.asarray(line.get_ydata(), dtype=float)
+        actual = np.asarray(line._station_sample_values, dtype=float)
+        if not len(times) or len(times) != len(actual):
+            selection.annotation.set_visible(False)
+            hide_reference()
+            return
+        numeric_times = np.asarray(date2num(times), dtype=float)
+        finite = np.isfinite(plotted) & np.isfinite(actual)
+        if not finite.any():
+            selection.annotation.set_visible(False)
+            hide_reference()
+            return
+        candidates = np.flatnonzero(finite)
+        index = candidates[np.argmin(np.abs(numeric_times[candidates] - selection.target[0]))]
+        axis = line.axes
+        annotation = selection.annotation
+        annotation.xy = (numeric_times[index], plotted[index])
+        annotation.set_zorder(101)
+        active["selection"] = selection
+        reference.set_xdata([numeric_times[index], numeric_times[index]])
+        reference.set_visible(True)
+        x_left, x_right = axis.get_xlim()
+        y_bottom, y_top = axis.get_ylim()
+        x_fraction = (numeric_times[index] - x_left) / (x_right - x_left)
+        y_fraction = (plotted[index] - y_bottom) / (y_top - y_bottom)
+        right = x_fraction > 0.5
+        high = y_fraction > 0.5
+        annotation.anncoords = axis.transAxes
+        annotation.xyann = (0.98 if right else 0.02, 0.98 if high else 0.02)
+        annotation.set_ha("right" if right else "left")
+        annotation.set_va("top" if high else "bottom")
+        annotation.set_text(
+            f"{line._station_code}\n"
+            f"lat={line._station_lat:.2f}, lon={line._station_lon:.2f}\n"
+            f"{pd.Timestamp(times[index]):%Y-%m-%d %H:%M:%S} UTC\n"
+            f"{line._station_quantity}: {actual[index]:.2f} {units}"
+        )
+        patch = annotation.get_bbox_patch()
+        if patch is not None:
+            patch.set_facecolor("#fff59d")
+            patch.set_edgecolor("#a78300")
+            patch.set_alpha(0.96)
+        axis.figure.canvas.draw_idle()
+
+    @cursor.connect("remove")
+    def on_remove(selection):
+        if active["selection"] is selection:
+            hide_reference()
+
+    return cursor
 
 try:
     from scipy.interpolate import griddata
@@ -1582,7 +1663,10 @@ def _read_custom_supermag_blocks(path: str, clean_vectors: bool = True) -> tuple
         frame["second"] = whole_seconds
         timestamps = pd.to_datetime(frame, utc=True, errors="coerce")
         timestamps += pd.to_timedelta(seconds - whole_seconds, unit="s")
-        unix = timestamps.astype("int64").to_numpy(dtype=float) / 1.0e9
+        unix = np.asarray(
+            (timestamps - pd.Timestamp("1970-01-01", tz="UTC")).dt.total_seconds(),
+            dtype=float,
+        )
 
         arrays = {
             name: mask_bad_magnetometer_values(ds[name][:])
@@ -2653,7 +2737,18 @@ class SuperMAGDownloadViewer:
         start_time = self.start_time_var.get().replace(":", "") if hasattr(self, "start_time_var") else "0300"
         end_date = self.end_date_var.get() if hasattr(self, "end_date_var") else start_date
         end_time = self.end_time_var.get().replace(":", "") if hasattr(self, "end_time_var") else "0600"
-        filename = f"{start_date}_{start_time}_{end_date}_{end_time}_supermag_nez.nc"
+        source = self.download_source_var.get() if hasattr(self, "download_source_var") else "supermag-1min"
+        if source == "gmag-native":
+            suffix = "native_mixed"
+        elif source == "combined-1min":
+            suffix = "combined_1min"
+        elif source == "gmag":
+            cadence = self.gmag_cadence_var.get() if hasattr(self, "gmag_cadence_var") else "1-min"
+            suffix = {"1-min": "gmag_1min", "10-sec": "gmag_10sec",
+                      "1-sec": "gmag_1sec", "2 Hz": "gmag_2Hz"}[cadence]
+        else:
+            suffix = "supermag_1min"
+        filename = f"{start_date}_{start_time}_{end_date}_{end_time}_{suffix}.nc"
         return str(Path.cwd() / filename)
 
     def choose_metadata_file(self) -> None:
@@ -6565,11 +6660,12 @@ class SuperMAGDownloadViewer:
         lines = []
         for stack_index, station_index in enumerate(order):
             raw = coordinate_data[station_index, time_mask, component_index]
-            y = (
+            sample_values = (
                 finite_time_derivative(raw, plot_times, derivative_scale)
                 if derivative
                 else mask_bad_magnetometer_values(raw)
             )
+            y = sample_values.copy()
             if offset != 0.0 and np.any(np.isfinite(y)):
                 y = y - np.nanmedian(y) + stack_index * offset
 
@@ -6585,6 +6681,8 @@ class SuperMAGDownloadViewer:
             line._station_code = self.data.station_codes[station_index]
             line._station_lat = self.data.glat[station_index]
             line._station_lon = normalize_longitude(self.data.glon[station_index])
+            line._station_sample_values = sample_values
+            line._station_quantity = quantity
             lines.append(line)
 
             finite_y = np.flatnonzero(np.isfinite(y))
@@ -6622,24 +6720,8 @@ class SuperMAGDownloadViewer:
             line_zorder=0.25,
         )
 
-        if HAS_MPLCURSORS and lines:
-            cursor = mplcursors.cursor(lines, hover=True)
-
-            @cursor.connect("add")
-            def _on_add(selection):
-                line = selection.artist
-                x_value, y_value = selection.target
-                try:
-                    time_text = DateFormatter("%Y-%m-%d %H:%M:%S")(x_value)
-                except Exception:
-                    time_text = str(x_value)
-                selection.annotation.set_text(
-                    f"{line._station_code}\n"
-                    f"lat={line._station_lat:.2f}, lon={line._station_lon:.2f}\n"
-                    f"{time_text} UTC\n{y_value:.2f} {units}"
-                )
-
         canvas = FigureCanvasTkAgg(figure, master=canvas_frame)
+        attach_stack_station_hover(lines, units)
         canvas.draw()
         canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
         toolbar = NavigationToolbar2Tk(canvas, canvas_frame, pack_toolbar=False)
@@ -6733,11 +6815,12 @@ class SuperMAGDownloadViewer:
             raw = mask_bad_magnetometer_values(
                 dbh_data[station_index, time_mask]
             )
-            y = (
+            sample_values = (
                 finite_time_derivative(raw, plot_times, derivative_scale)
                 if derivative
                 else raw
             )
+            y = sample_values.copy()
             if offset != 0.0 and np.any(np.isfinite(y)):
                 y = y - np.nanmedian(y) + stack_index * offset
 
@@ -6755,6 +6838,8 @@ class SuperMAGDownloadViewer:
             line._station_lon = normalize_longitude(
                 self.data.glon[station_index]
             )
+            line._station_sample_values = sample_values
+            line._station_quantity = quantity
             lines.append(line)
 
             finite_y = np.flatnonzero(np.isfinite(y))
@@ -6792,26 +6877,8 @@ class SuperMAGDownloadViewer:
             line_zorder=0.25,
         )
 
-        if HAS_MPLCURSORS and lines:
-            cursor = mplcursors.cursor(lines, hover=True)
-
-            @cursor.connect("add")
-            def _on_add(selection):
-                line = selection.artist
-                x_value, y_value = selection.target
-                try:
-                    time_text = DateFormatter("%Y-%m-%d %H:%M:%S")(x_value)
-                except Exception:
-                    time_text = str(x_value)
-                selection.annotation.set_text(
-                    f"{line._station_code}\n"
-                    f"lat={line._station_lat:.2f}, "
-                    f"lon={line._station_lon:.2f}\n"
-                    f"{time_text} UTC\n"
-                    f"{y_value:.2f} {units}"
-                )
-
         canvas = FigureCanvasTkAgg(figure, master=canvas_frame)
+        attach_stack_station_hover(lines, units)
         canvas.draw()
         canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
         toolbar = NavigationToolbar2Tk(canvas, canvas_frame, pack_toolbar=False)

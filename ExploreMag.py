@@ -85,35 +85,49 @@ def _bounded_themis_download(url: str, out: Optional[str] = None, bar=None) -> s
     """Download a THEMIS file with bounded waits and an atomic final write."""
     del bar
     filename = Path(urllib.parse.unquote(urllib.parse.urlsplit(url).path)).name
+    if not filename and out and not Path(out).is_dir():
+        filename = Path(out).name
     if not filename:
         raise ValueError("THEMIS download URL has no filename")
     output = Path(out) / filename if out and Path(out).is_dir() else Path(out or filename)
-    if output.exists():
+    if output.exists() and output.stat().st_size > 0:
         return str(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     started = time.monotonic()
-    print(f"[Combined] THEMIS request starting: {filename}", flush=True)
+    network = "IMAGE" if "starttime=" in url else "THEMIS"
+    print(f"{network} request starting: {filename}", flush=True)
     try:
-        with urllib.request.urlopen(url, timeout=30) as response:
-            with tempfile.NamedTemporaryFile(
-                prefix=f".{filename}.", suffix=".part", dir=output.parent,
-                delete=False,
-            ) as handle:
-                temporary = Path(handle.name)
-                read_chunk = getattr(response, "read1", response.read)
-                while True:
-                    if time.monotonic() - started > 180:
-                        raise TimeoutError(f"THEMIS download exceeded 180 seconds: {filename}")
-                    chunk = read_chunk(1024 * 1024)
-                    if not chunk:
-                        break
-                    handle.write(chunk)
-        temporary.replace(output)
-        print(f"[Combined] THEMIS request completed: {filename}", flush=True)
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(url, timeout=30) as response:
+                    with tempfile.NamedTemporaryFile(
+                        prefix=f".{filename}.", suffix=".part", dir=output.parent,
+                        delete=False,
+                    ) as handle:
+                        temporary = Path(handle.name)
+                        read_chunk = getattr(response, "read1", response.read)
+                        while True:
+                            if time.monotonic() - started > 180:
+                                raise TimeoutError(f"THEMIS download exceeded 180 seconds: {filename}")
+                            chunk = read_chunk(1024 * 1024)
+                            if not chunk:
+                                break
+                            handle.write(chunk)
+                if temporary.stat().st_size == 0:
+                    raise IOError(f"empty {network} response")
+                temporary.replace(output)
+                break
+            except Exception:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+                if attempt == 2 or time.monotonic() - started > 180:
+                    raise
+                time.sleep(0.5 * (attempt + 1))
+        print(f"{network} request completed: {filename}", flush=True)
         return str(output)
     except Exception as exc:
-        print(f"[Combined] THEMIS request failed: {filename}: {exc}", flush=True)
+        print(f"{network} request failed: {filename}: {exc}", flush=True)
         raise
     finally:
         if temporary is not None:
@@ -549,7 +563,7 @@ def _install_gmag_first_sample_baseline_compatibility(downloader_module) -> None
                     f"first complete vector is {delay_seconds:g} s after output start"
                 )
 
-            retry_index = int(np.searchsorted(original_target.asi8, baseline_time.value))
+            retry_index = int(original_target.searchsorted(baseline_time))
             if retry_index >= len(original_target) - 1:
                 raise ValueError("too few output samples remain after the first complete vector")
             retry_target = original_target[retry_index:]
@@ -1071,8 +1085,23 @@ class _GroundAnalysis(viewer.SuperMAGDownloadViewer):
         self.map_colormap_var = tk.StringVar(value="RdBu_r")
         self.download_source_var = tk.StringVar(value="supermag-1min")
         self.gmag_cadence_var = tk.StringVar(value="2 Hz")
+        self._automatic_output_filename = self.output_file_var.get()
+        for variable in (
+            self.start_date_var, self.start_time_var,
+            self.end_date_var, self.end_time_var,
+            self.download_source_var, self.gmag_cadence_var,
+        ):
+            variable.trace_add("write", self._refresh_automatic_output_filename)
         self.pi2_band_min_var = tk.StringVar(value="40")
         self.pi2_band_max_var = tk.StringVar(value="150")
+
+    def _refresh_automatic_output_filename(self, *_args) -> None:
+        previous = getattr(self, "_automatic_output_filename", "")
+        current = self.output_file_var.get()
+        generated = self._default_output_filename()
+        if current == previous or not current:
+            self.output_file_var.set(generated)
+        self._automatic_output_filename = generated
 
     def _build_interface(self) -> None:
         super()._build_interface()
@@ -1366,10 +1395,9 @@ spec.loader.exec_module(module)
 module._install_gmag_runtime_compatibility()
 module.gmag_downloader.load_station_catalogue = module._load_gmag_station_catalogue_compat
 module.gmag_downloader.STRICT_SPIKE_DURATION = True
-if os.environ.get("EXPLOREMAG_COMBINED_GMAG") == "1":
-    from gmag.arrays import themis
-    themis.wget.download = module._bounded_themis_download
-    print("[Combined] Bounded THEMIS file requests enabled (30 s read, 180 s file)", flush=True)
+from gmag.arrays import themis
+themis.wget.download = module._bounded_themis_download
+print("Bounded THEMIS file requests enabled (30 s read, 180 s file)", flush=True)
 raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
 """
 
@@ -1427,6 +1455,12 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
             self.root.after(1500, lambda: self._terminate_gmag_process(force=True))
             return
         super().stop_download()
+
+    def close(self) -> None:
+        """Stop the active child process before destroying the Tk window."""
+        self._download_stop_event.set()
+        self._terminate_gmag_process(force=True)
+        super().close()
 
     def _update_gmag_progress(
         self,
@@ -1513,7 +1547,7 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
                                 c, t, d
                             ),
                         )
-                    elif line.startswith("Prefetching"):
+                    elif line.startswith(("Prefetching", "CARISMA files ")):
                         self.root.after(
                             0,
                             lambda text=line: self._update_gmag_phase(text, 4.0),
@@ -1523,7 +1557,7 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
                             0,
                             lambda text=line: self._update_gmag_phase(text, 5.0),
                         )
-                    elif line.startswith("[Combined] THEMIS request"):
+                    elif line.startswith(("[Combined] THEMIS request", "THEMIS request", "IMAGE request")):
                         self.root.after(
                             0,
                             lambda text=line: self._update_gmag_phase(text, 6.0),
@@ -4336,15 +4370,11 @@ raise SystemExit(module.gmag_downloader.main(sys.argv[2:]))
 
     def create_selected_plots(self) -> None:
         """Dispatch indices independently; enhance inherited station stacks."""
-        if self.plot_mode_var.get().strip() == "sm_indices":
+        mode = self.plot_mode_var.get().strip()
+        if mode == "sm_indices":
             self.plot_supermag_indices()
             return
         super().create_selected_plots()
-        for record in getattr(self, "_automatic_stack_plots", []):
-            canvas = record.get("canvas")
-            axis = record.get("axis")
-            if canvas is not None and axis is not None:
-                self._attach_time_value_cursor(canvas, [axis])
 
 
     # ------------------------------------------------------------------
@@ -10484,10 +10514,37 @@ class _OmniPanels(_GroundAnalysis):
             position,
         )
         solar = self._apply_figure_omni(self.manual_stack_figure, redraw=False)
+        self._layout_manual_stack_with_solar(solar)
         super()._attach_time_value_cursor(
             self.manual_stack_canvas, list(self._manual_stack_axes) + solar
         )
         self.manual_stack_canvas.draw_idle()
+
+    def _layout_manual_stack_with_solar(self, solar_axes) -> None:
+        """Give magnetic and solar rows equal physical height in the scroller."""
+        figure = self.manual_stack_figure
+        canvas = self.manual_stack_canvas
+        if figure is None or canvas is None or not solar_axes:
+            return
+        base_axes = list(self._manual_stack_axes)
+        rows = list(solar_axes) + base_axes
+        height_in = max(3.4, 0.35 + 1.40 * len(rows))
+        figure.set_size_inches(figure.get_figwidth(), height_in, forward=False)
+        top = 1.0 - 0.20 / height_in
+        bottom = 0.35 / height_in
+        gap = 0.10 / height_in
+        row_height = (top - bottom - gap * (len(rows) - 1)) / len(rows)
+        for index, axis in enumerate(rows):
+            y = top - (index + 1) * row_height - index * gap
+            axis.set_position([0.12, y, 0.82, row_height])
+        widget = canvas.get_tk_widget()
+        widget.configure(height=int(round(height_in * figure.dpi)))
+        if self.manual_stack_scroll_canvas is not None:
+            self.manual_stack_scroll_canvas.after_idle(
+                lambda: self.manual_stack_scroll_canvas.configure(
+                    scrollregion=self.manual_stack_scroll_canvas.bbox("all")
+                )
+            )
 
     def _align_pulsation_scalogram(self, figure, base_axes) -> None:
         if len(base_axes) < 2:
@@ -15133,8 +15190,7 @@ class ExploreMagAnalyzer(_CachedSolarData):
 
     @staticmethod
     def _combined_output_path(output_path: Path) -> Path:
-        suffix = output_path.suffix or ".nc"
-        return output_path.with_name(f"{output_path.stem}_combined{suffix}")
+        return output_path
 
     @staticmethod
     def _combined_log(context: dict[str, Any], stage: str) -> None:
@@ -19514,6 +19570,8 @@ class ExploreMagAnalyzer(_CachedSolarData):
             line._station_lon = viewer.normalize_longitude(
                 self.data.glon[station_index]
             )
+            line._station_sample_values = full_rate[time_mask].copy()
+            line._station_quantity = "R"
             lines.append(line)
             finite_y = np.flatnonzero(np.isfinite(y))
             if finite_y.size:
@@ -19537,6 +19595,7 @@ class ExploreMagAnalyzer(_CachedSolarData):
             line_alpha=0.85, line_zorder=0.25,
         )
         canvas = FigureCanvasTkAgg(figure, master=frame)
+        viewer.attach_stack_station_hover(lines, units)
         canvas.draw()
         canvas.get_tk_widget().pack(fill=viewer.tk.BOTH, expand=True)
         toolbar = NavigationToolbar2Tk(canvas, frame, pack_toolbar=False)
@@ -19566,7 +19625,6 @@ class ExploreMagAnalyzer(_CachedSolarData):
         window.protocol("WM_DELETE_WINDOW", close_window)
         self._add_latest_stack_tick_controls(len(self._automatic_stack_plots) - 1)
         self._align_time_series_ticks(figure)
-        self._attach_time_value_cursor(canvas, [axis])
 
     def _transform_manual_derivative(self, mode: str) -> None:
         self._transform_manual_derivative_v18(mode)

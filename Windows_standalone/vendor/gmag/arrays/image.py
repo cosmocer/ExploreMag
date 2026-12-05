@@ -55,6 +55,9 @@ import pandas as pd
 import numpy as np
 import gzip
 import wget
+import time
+import tempfile
+import urllib.request
 
 import gmag
 from gmag.config import get_config_file
@@ -185,22 +188,41 @@ def download(sdate=None,
         fn = os.path.join(row['dir'], row['fname'])
         # only donwnload if file does not exist
         #or force is true
-        if not os.path.exists(fn) or force:
-            # if forcing download and file
-            #exists remove file before
-            #redownloading
-            if os.path.exists(fn):
-                os.remove(fn)
-
+        if not os.path.exists(fn) or os.path.getsize(fn) == 0 or force:
             # generate http link for file
             hlink = http_dir+'starttime={0:04d}{1:02d}{2:02d}&length=1440&format=text&sample_rate=10'.format(
                 row['date'].year, row['date'].month, row['date'].day)
             if gz:
                 hlink = hlink+'&compress'
-            #download data
+            # Write to a temporary file so an interrupted request cannot be
+            # mistaken for a valid cached daily file.
             print(hlink)
-            req = wget.download(hlink,out=fn,bar=wget.bar_adaptive)
-            print('\n {}'.format(req))
+            started = time.monotonic()
+            for attempt in range(3):
+                temporary = None
+                try:
+                    with urllib.request.urlopen(hlink, timeout=30) as response:
+                        with tempfile.NamedTemporaryFile(
+                            dir=row['dir'], suffix='.part', delete=False
+                        ) as handle:
+                            temporary = handle.name
+                            while True:
+                                if time.monotonic() - started > 180:
+                                    raise TimeoutError('IMAGE download exceeded 180 seconds')
+                                chunk = response.read(1024 * 1024)
+                                if not chunk:
+                                    break
+                                handle.write(chunk)
+                    if os.path.getsize(temporary) == 0:
+                        raise IOError('empty IMAGE response')
+                    os.replace(temporary, fn)
+                    break
+                except Exception:
+                    if temporary and os.path.exists(temporary):
+                        os.remove(temporary)
+                    if attempt == 2 or time.monotonic() - started > 180:
+                        raise
+                    time.sleep(0.5 * (attempt + 1))
         else:
             print('File {0} exists use force=True to download'.format(row['fname']))
 
@@ -394,22 +416,14 @@ def rotate(i_df,
         stn_dat = stn_cgm[stn_cgm['code'] == stn].reset_index(drop=True)
         dec = float(stn_dat.loc[0,'declination'])
 
-        # some of the IMAGE magnetometers
-        # have negative Z values. Z should
-        # always positive. These mags are
-        # likely measuring variations which
-        # we can't calculate H and D for.
-        if any(i_df[stn+'_Z'] < 0):
-            i_df[stn+'_H'] = np.nan
-            i_df[stn+'_D'] = np.nan
-        else:
-            h = i_df[stn+'_X'].astype(float) * np.cos(np.deg2rad(dec)) + \
-                i_df[stn+'_Y'].astype(float) * np.sin(np.deg2rad(dec))
-            d = i_df[stn+'_Y'].astype(float) * np.cos(np.deg2rad(dec)) - \
-                i_df[stn+'_X'].astype(float) * np.sin(np.deg2rad(dec))
-
-            i_df[stn+'_H'] = h
-            i_df[stn+'_D'] = d
+        # The vertical component's sign does not determine horizontal quality.
+        # Rotate each valid geographic X/Y pair independently in nT.
+        h = i_df[stn+'_X'].astype(float) * np.cos(np.deg2rad(dec)) + \
+            i_df[stn+'_Y'].astype(float) * np.sin(np.deg2rad(dec))
+        d = i_df[stn+'_Y'].astype(float) * np.cos(np.deg2rad(dec)) - \
+            i_df[stn+'_X'].astype(float) * np.sin(np.deg2rad(dec))
+        i_df[stn+'_H'] = h
+        i_df[stn+'_D'] = d
 
         if meta.empty:
             meta = stn_dat

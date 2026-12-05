@@ -4,6 +4,12 @@ These instructions prepare a Windows computer to build ExploreMag from the `Wind
 
 https://github.com/cosmocer/ExploreMag/tree/main/Windows_standalone
 
+Build from the complete current repository checkout. The Windows spec imports
+`ExploreMag.py`, `mag_viewer.py`, and `gmag_download_and_clean.py` from the
+repository root, plus the GMAG source in `Windows_standalone/vendor/gmag`.
+Keep those files together when copying the checkout to Windows; editing or
+building only the `Windows_standalone` folder will miss shared source changes.
+
 ## 1. Download Python 3.11
 
 Download the 64-bit Windows installer for Python 3.11.9 from the official Python website:
@@ -86,6 +92,13 @@ Then run in PowerShell:
 ```powershell
 Unblock-File .\build.ps1
 .\build.ps1
+```
+
+To run the source regression tests before packaging, run this from the
+repository root after creating the virtual environment:
+
+```powershell
+.\Windows_standalone\.venv\Scripts\python.exe -m unittest discover -s tests -p 'test*.py'
 ```
 
 The script creates `dist\ExploreMag-Windows.zip` and verifies the packaged

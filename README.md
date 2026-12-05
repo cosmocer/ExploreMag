@@ -10,7 +10,7 @@ ExploreMag is a desktop application for downloading, converting, inspecting, map
 > filtered trace or scalogram ridge is evidence to investigate, not by itself
 > proof of a physical mode or event onset. At all times, validate the results.
 
-The latest program is `ExploreMag_v2.py`. Keep it in the same directory as:
+The current program is `ExploreMag.py`. Keep it in the same directory as:
 
 - `mag_viewer.py` — download, NetCDF/CSV loading, map, and time-series viewer.
 - `mag_analyzer.py` — reusable Pi2 polarization calculations and figures.
@@ -47,6 +47,8 @@ The latest program is `ExploreMag_v2.py`. Keep it in the same directory as:
 [**Download ExploreMag for Windows (.zip)**](https://github.com/cosmocer/ExploreMag/releases/download/windows-2026-12-05/ExploreMag-Windows.zip)
 
 Extract the entire ZIP and run `ExploreMag.exe` from the extracted folder.
+The release ZIP is a packaged build; source changes require a new Windows
+build using `Windows_standalone/build.ps1`.
 
 On Ubuntu, install Tkinter and create a virtual environment:
 
@@ -192,12 +194,22 @@ button.
 | ExploreMag option | Data source and download method | Output |
 | --- | --- | --- |
 | **SuperMAG 1-minute** | Uses the **SuperMAG web-services API** directly: `inventory.php` identifies stations and `data-api.php` downloads NEZ/GEO vectors. A valid SuperMAG logon is required. It does not use GMAG. | SuperMAG one-minute station data on the returned timestamps. |
+| **Combined 1-minute** | Downloads SuperMAG and GMAG station data for the selected interval and combines them using the application's source priorities. | One-minute combined NetCDF on the selected UTC interval. |
 | **gmag 2 Hz** | Uses the same **GMAG** sources and fallbacks described above; it does not call the SuperMAG data API. | All accepted stations on one common 0.5-second grid (2 Hz). |
 | **gmag 1-second** | Uses **GMAG**, not the SuperMAG API. GMAG station loaders obtain THEMIS-hosted ground-magnetometer data, CARISMA data, and MagStar data. IMAGE stations prefer high-resolution THEMIS-hosted files and fall back to `gmag.arrays.image` when necessary. | All accepted stations on one common 1-second grid. |
 | **gmag 10-second** | Uses the same **GMAG** sources and fallbacks; it does not call the SuperMAG data API. IMAGE native 10-second measurements are accepted, and every accepted station is placed on the common IMAGE-compatible 10-second grid. | All accepted stations on one common 10-second grid. |
 | **gmag 1-minute** | Uses the same **GMAG** sources and fallbacks; it does not call the SuperMAG data API. Native faster data are averaged into one-minute bins, and native one-minute stations are accepted. | All accepted stations in a rectangular ExploreMag-compatible NetCDF file on exact UTC minute marks. |
 | **native cadence** | Uses **GMAG**, not the SuperMAG API, and preserves each station's original cadence. | A NetCDF4 file with station-specific `/stations/<code>/time` and magnetic variables. ExploreMag can open this grouped layout. |
 | **Custom SuperMAG** button | Opens a local SuperMAG custom block/vector NetCDF file, detects its cadence, aligns nominal sample times, and converts it to the suite's rectangular station/time/component format. Interior gaps shorter than five seconds are filled; longer gaps remain missing. | The converted file is saved beside the source as `<source-name>_converted_for_exploremag.nc`, then opened automatically. |
+
+The default output name is
+`yyyy-mm-dd_HHMM_yyyy-mm-dd_HHMM_{data_source}_{resolution}.nc`, using the
+selected UTC start and end times. The suffix is `native_mixed`,
+`supermag_1min`, `combined_1min`, or `gmag_1min`, `gmag_10sec`,
+`gmag_1sec`, or `gmag_2Hz` according to the selected mode. ExploreMag updates
+that name when the interval or mode changes and keeps a filename you enter
+manually. Previously saved NetCDF files can still be opened by their existing
+names.
 
 SuperMAG indices are a separate feature. **Download and save SuperMAG
 indices** uses the SuperMAG indices API and is independent of the ground-field
@@ -209,6 +221,17 @@ GMAG data are cleaned at their measured native cadence before being placed on
 a common output grid. The resulting NetCDF records each station's native and
 output cadence, processing description, coverage, baseline method, and quality
 flags.
+
+When faster GMAG data are downsampled, each output timestamp marks the centre
+of a non-overlapping averaging window aligned to the UTC cadence grid. For
+example, the value at 12:00:00 UTC on the one-minute grid uses samples from
+11:59:30 inclusive to 12:00:30 exclusive. Downloads include the adjacent
+half-window on both sides, including across daily file boundaries. Each window
+requires at least 90% valid input-cadence samples by default; insufficiently
+covered windows remain missing rather than being filled from neighbouring
+averages. The threshold can be set with `--averaging-min-coverage`, and both
+the convention and threshold are recorded in NetCDF metadata. Native-cadence
+measurements and values returned directly by SuperMAG are not downsampled.
 
 ### GMAG 2 Hz
 
@@ -224,8 +247,8 @@ flags.
 ### GMAG 1-second
 
 - The output timestamps are spaced by one second.
-- Native 0.5-second data are averaged into populated one-second bins. This
-  retains available high-rate observations and avoids phase-offset gaps.
+- Native 0.5-second data are averaged into centred one-second windows when
+  they meet the valid-data coverage threshold.
 - Native data slower than one second, or missing requested timestamps, require
   linear interpolation and are filled only within the configured short-gap
   limit. Longer gaps remain missing.
@@ -234,18 +257,16 @@ flags.
 
 - The output timestamps are spaced by ten seconds and are shared by all
   accepted stations, matching the IMAGE cadence.
-- Native higher-rate data are averaged into populated 10-second bins. This
-  prevents continuous phase-offset input from appearing to contain regular
-  gaps merely because samples do not fall exactly on grid timestamps.
-- Missing requested timestamps are filled by linear interpolation only when
-  allowed by the configured short-gap duration. A gap exceeding that duration
-  remains NaN and is not silently bridged.
+- Native higher-rate data are averaged into centred 10-second windows on the
+  UTC grid when they meet the valid-data coverage threshold.
+- Averaging windows below that threshold remain NaN. Slower native data may
+  still use the configured short-gap interpolation onto the output grid.
 
 ### GMAG 1-minute
 
 - The shared output timestamps are spaced by 60 seconds and always fall on
   exact UTC minute marks (seconds and microseconds are zero).
-- Native higher-rate measurements are averaged into populated one-minute bins;
+- Native higher-rate measurements are averaged into centred one-minute windows;
   native one-minute measurements are retained on the common grid.
 - The rectangular result is written as a NetCDF file that ExploreMag opens
   through the same pathway as the other common-cadence GMAG products.
@@ -414,6 +435,8 @@ axis settings, and point annotations.
 The manual interval can be changed after panels are added. The window supports
 component or dBh display, common or independent y scaling, point marking,
 annotation lists, removal of selections, text export, and PNG output.
+Selected solar-wind parameters use panels of the same height as the magnetic
+panels. The plot grows vertically and scrolls when more panels are selected.
 
 Use it to build a publication-oriented subset after the automatic stacks have
 identified the most informative stations.
@@ -450,17 +473,18 @@ inspection of the contributing stations or establish a unique onset time.
 
 ### Time/value readouts and legends
 
-In v2, time-series figures use a synchronized vertical dashed cursor. Move the
-pointer over a subplot to display the nearest UTC time and the values of all
-visible series on that axis; the dashed line is shown at the same time across
-the related subplots. The last position remains visible when the pointer moves
-to **Save PNG…**, so the marker and readout are included in the saved figure.
-Right-click inside the figure to clear the marker.
+Automatic component, component-derivative, dBh, dBh/dt, and R stacks show one
+yellow station label on hover. It reports the station coordinates, the actual
+UTC sample time, and the plotted scientific value before any vertical stacking
+offset. A dashed grey line marks that same sample time across the full height
+of the plot. The automatic stacks do not show an all-station value box.
 
-This behavior applies to the embedded single-station plot, automatic and
-manual stacks, pulsation plots, ULF series, SuperMAG-index line plots, and
-other generated time-series figures. Scalograms report the nearest UTC time,
-period, and power instead of line-series values.
+Other time-series figures use a synchronized dashed time cursor and a readout
+of the nearest UTC time and visible series values. This includes the embedded
+single-station plot, manual stacks, pulsation plots, ULF series, and
+SuperMAG-index line plots. Scalograms report time, period, and power. Their
+cursor and readout can remain visible while moving to **Save PNG…**; right-click
+inside the figure to clear them.
 
 When multiple subplots contain the same named series, v2 places one global
 legend beneath the figure title and removes the duplicate subplot legends.
@@ -739,9 +763,11 @@ are broadly consistent, and results are not dominated by filter edges.
 ## Saving and exporting
 
 - Use each figure's **Save PNG…** control for maps and analysis figures.
-- To include a time/value marker, move the cursor to the desired sample before
-  clicking **Save PNG…**. The last dashed marker and annotation persist while
-  the pointer moves to the button; right-click the plot to clear them.
+- To include a marker in a saved non-stacked time-series figure, move the
+  cursor to the desired sample before clicking **Save PNG…**. Its dashed marker
+  and readout persist while the pointer moves to the button; right-click the
+  plot to clear them. Automatic-stack hover labels and their dashed reference
+  lines disappear when the pointer leaves the figure.
 - Repeated series names across subplots are represented by one global legend
   beneath the title in both the window and saved PNG.
 - Pulsation windows export filtered Pi or Pc component time series as CSV.

@@ -111,6 +111,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import gzip
+import tempfile
+import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 import re
 import sys
@@ -177,6 +181,7 @@ DEFAULT_FILTER_PADDING_SECONDS = 900
 DEFAULT_CARISMA_DOWNLOAD_WORKERS = 6
 DEFAULT_CARISMA_REQUEST_TIMEOUT_SECONDS = 5.0
 DEFAULT_CARISMA_FALLBACK_MODE = "fast"
+DEFAULT_AVERAGING_MIN_COVERAGE = 0.90
 
 # A very conservative physical-range check. Common CDF fill values are much
 # larger than this. Ordinary ground magnetic-field values are far below it.
@@ -574,6 +579,52 @@ def dataframe_metadata_text(meta: Any, code: str) -> str:
 # Import and station catalogue
 # =============================================================================
 
+def bounded_gmag_wget(url: str, out: Optional[str] = None, bar: Any = None) -> str:
+    """Drop-in wget replacement with verified TLS, bounded retries and atomic cache writes."""
+    del bar
+    name = Path(urllib.parse.unquote(urllib.parse.urlsplit(url).path)).name
+    if not name and out and not Path(out).is_dir():
+        name = Path(out).name
+    if not name:
+        raise ValueError("GMAG URL has no filename")
+    destination = Path(out) / name if out and Path(out).is_dir() else Path(out or name)
+    if destination.exists() and destination.stat().st_size > 0:
+        return str(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    network = "IMAGE" if "starttime=" in url else "THEMIS"
+    started = time.monotonic()
+    print(f"{network} request starting: {name}", flush=True)
+    for attempt in range(3):
+        temporary = None
+        try:
+            with urllib.request.urlopen(url, timeout=30) as response:
+                with tempfile.NamedTemporaryFile(
+                    prefix=f".{name}.", suffix=".part",
+                    dir=destination.parent, delete=False,
+                ) as handle:
+                    temporary = Path(handle.name)
+                    while True:
+                        if time.monotonic() - started > 180:
+                            raise TimeoutError(f"{network} download exceeded 180 seconds")
+                        chunk = response.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        handle.write(chunk)
+            if temporary.stat().st_size == 0:
+                raise IOError(f"empty {network} response")
+            temporary.replace(destination)
+            print(f"{network} request completed: {name}", flush=True)
+            return str(destination)
+        except Exception as exc:
+            print(f"{network} request attempt {attempt + 1}/3 failed: {name}: {exc}", flush=True)
+            if attempt == 2 or time.monotonic() - started > 180:
+                raise
+            time.sleep(0.5 * (attempt + 1))
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+    raise RuntimeError("unreachable download state")
+
 def import_gmag():
     try:
         from gmag import utils  # type: ignore
@@ -586,6 +637,7 @@ def import_gmag():
             "install it with 'pip install -e .'. Original import error: "
             + repr(exc)
         ) from exc
+    themis.wget.download = bounded_gmag_wget
     return utils, themis, carisma
 
 
@@ -976,24 +1028,38 @@ def _download_one_carisma_file(
     import requests
 
     filename = Path(str(row["dir"])) / str(row["fname"])
-    if filename.exists() and not force_download:
+    if filename.exists() and filename.stat().st_size > 0 and not force_download:
         return "cached", str(filename)
     if not download_missing:
         return "missing", f"{filename}: not cached (existing-only mode)"
 
     filename.parent.mkdir(parents=True, exist_ok=True)
     url = str(row["hdir"]) + str(row["fname"])
+    from requests.adapters import HTTPAdapter
+    from urllib3.util.retry import Retry
+    session = requests.Session()
+    session.mount("https://", HTTPAdapter(max_retries=Retry(
+        total=2, backoff_factor=0.4, status_forcelist=(429, 500, 502, 503, 504)
+    )))
+    temporary = filename.with_suffix(filename.suffix + ".part")
     try:
-        response = requests.get(url, timeout=timeout_seconds)
+        with session.get(url, timeout=(timeout_seconds, timeout_seconds), stream=True) as response:
+            if response.status_code in (404, 410):
+                return "missing", f"{url}: HTTP {response.status_code}"
+            response.raise_for_status()
+            with temporary.open("wb") as handle:
+                for chunk in response.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        handle.write(chunk)
+        if temporary.stat().st_size == 0:
+            raise IOError("empty response")
+        temporary.replace(filename)
+        return "downloaded", str(filename)
     except Exception as exc:
         return "error", f"{url}: {exc}"
-    if not response.ok:
-        return "missing", f"{url}: HTTP {response.status_code}"
-
-    temporary = filename.with_suffix(filename.suffix + ".part")
-    temporary.write_bytes(response.content)
-    temporary.replace(filename)
-    return "downloaded", str(filename)
+    finally:
+        temporary.unlink(missing_ok=True)
+        session.close()
 
 
 def prefetch_carisma_files(
@@ -1005,6 +1071,7 @@ def prefetch_carisma_files(
     download_missing: bool,
     workers: int,
     timeout_seconds: float,
+    progress_callback: Optional[Any] = None,
 ) -> dict[str, int]:
     """Download all selected CARISMA files concurrently.
 
@@ -1032,12 +1099,15 @@ def prefetch_carisma_files(
             ): row
             for row in tasks
         }
-        for future in as_completed(future_map):
+        for completed, future in enumerate(as_completed(future_map), start=1):
             try:
-                status, _ = future.result()
+                status, detail = future.result()
             except Exception:
                 status = "error"
+                detail = "worker failed"
             counts[status] = counts.get(status, 0) + 1
+            if progress_callback is not None:
+                progress_callback(completed, len(tasks), status, detail)
     return counts
 
 
@@ -1099,8 +1169,7 @@ def _read_carisma_f01_window(
     frame = frame.loc[frame.index.notna()]
     components = [f"{code.upper()}_X", f"{code.upper()}_Y", f"{code.upper()}_Z"]
     good = frame[f"{code.upper()}_flag"].astype(str).str.strip().eq(".")
-    vertical_positive = frame[f"{code.upper()}_Z"] >= 0
-    frame.loc[~(good & vertical_positive), components] = np.nan
+    frame.loc[~good, components] = np.nan
     return frame
 
 
@@ -1735,7 +1804,9 @@ def select_station_component_columns(
     def choose(labels: Sequence[str]) -> Optional[tuple[str, str]]:
         for label in labels:
             for column, token, _ in usable:
-                if token == label:
+                if token == label and pd.to_numeric(
+                    frame[column], errors="coerce"
+                ).notna().any():
                     return column, token
         return None
 
@@ -1773,6 +1844,29 @@ def extract_station_frame(
     frame = frame.loc[np.asarray(valid_time)].copy()
     frame.index = index[valid_time]
     frame = frame.sort_index()
+
+    # Older GMAG IMAGE loaders blank H/D for an entire day if any Z sample is
+    # negative. Recover only those missing horizontal values from valid X/Y
+    # using the station's geographic-to-geomagnetic declination.
+    horizontal = [f"{code.upper()}_{axis}" for axis in ("H", "D", "X", "Y")]
+    if all(name in frame for name in horizontal) and isinstance(meta, pd.DataFrame):
+        rows = meta
+        if "code" in rows:
+            rows = rows.loc[rows["code"].astype(str).str.upper() == code.upper()]
+        if not rows.empty and "declination" in rows:
+            declination = pd.to_numeric(rows.iloc[0]["declination"], errors="coerce")
+            if np.isfinite(declination):
+                angle = np.deg2rad(float(declination))
+                x = pd.to_numeric(frame[horizontal[2]], errors="coerce")
+                y = pd.to_numeric(frame[horizontal[3]], errors="coerce")
+                h = x * np.cos(angle) + y * np.sin(angle)
+                d = y * np.cos(angle) - x * np.sin(angle)
+                frame[horizontal[0]] = pd.to_numeric(
+                    frame[horizontal[0]], errors="coerce"
+                ).combine_first(h)
+                frame[horizontal[1]] = pd.to_numeric(
+                    frame[horizontal[1]], errors="coerce"
+                ).combine_first(d)
 
     columns, source_labels, mapping = select_station_component_columns(frame, code, meta)
     out = pd.DataFrame(index=frame.index)
@@ -1843,7 +1937,7 @@ def data_resolution_seconds(frame: pd.DataFrame) -> float:
     times = frame.index[valid]
     if len(times) < 2:
         return np.nan
-    diffs = np.diff(times.asi8).astype(float) / 1.0e9
+    diffs = np.asarray((times[1:] - times[:-1]).total_seconds(), dtype=float)
     diffs = diffs[np.isfinite(diffs) & (diffs > 0)]
     if diffs.size == 0:
         return np.nan
@@ -1898,7 +1992,9 @@ def _split_mask_by_run_duration(
                 dtype=float,
             )
         else:
-            diffs = np.diff(valid_index.asi8).astype(float) / 1.0e9
+            diffs = np.asarray(
+                (valid_index[1:] - valid_index[:-1]).total_seconds(), dtype=float
+            )
         diffs = diffs[np.isfinite(diffs) & (diffs > 0)]
         cadence_seconds = float(np.nanmedian(diffs)) if diffs.size else 1.0
     else:
@@ -2165,11 +2261,9 @@ def cadence_time_grid(
     cadence = snap_cadence_seconds(cadence_seconds)
     grid_start = parse_utc(start)
     grid_end = parse_utc(end)
-    if np.isclose(cadence, 60.0, rtol=0.0, atol=1.0e-9):
-        # The minute product is always labelled on exact UTC minute marks,
-        # even when the requested interval includes non-zero seconds.
-        grid_start = grid_start.ceil("1min")
-        grid_end = grid_end.floor("1min")
+    rule = pd.to_timedelta(cadence, unit="s")
+    grid_start = grid_start.ceil(rule)
+    grid_end = grid_end.floor(rule)
     return pd.date_range(
         start=grid_start,
         end=grid_end,
@@ -2187,6 +2281,32 @@ def _align_frame_to_rule(
     return work.groupby(level=0).mean().sort_index()
 
 
+def centred_boxcar_average(
+    frame: pd.DataFrame,
+    input_seconds: float,
+    output_seconds: float,
+    minimum_coverage: float = DEFAULT_AVERAGING_MIN_COVERAGE,
+    coverage_frame: Optional[pd.DataFrame] = None,
+) -> pd.DataFrame:
+    """Average on the UTC grid with each label at the centre of its window."""
+    rule = pd.to_timedelta(output_seconds, unit="s")
+    half = rule / 2
+    bins = frame.resample(
+        rule, origin="epoch", offset=-half, label="left", closed="left"
+    )
+    means = bins.mean()
+    counts = bins.count()
+    if coverage_frame is not None:
+        observed_counts = coverage_frame.resample(
+            rule, origin="epoch", offset=-half, label="left", closed="left"
+        ).count()
+        counts = counts.combine(observed_counts, np.minimum)
+    expected = output_seconds / input_seconds
+    means = means.where(counts >= minimum_coverage * expected)
+    means.index = means.index + half
+    return means
+
+
 def resample_native_to_output_grid(
     frame: pd.DataFrame,
     target_time: pd.DatetimeIndex,
@@ -2202,6 +2322,7 @@ def resample_native_to_output_grid(
     zero_dropout_threshold_nt: float,
     zero_dropout_check: bool,
     zero_reference_frame: Optional[pd.DataFrame] = None,
+    averaging_min_coverage: float = DEFAULT_AVERAGING_MIN_COVERAGE,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, str]:
     """Clean at native cadence, then place data on the requested output grid.
 
@@ -2215,6 +2336,7 @@ def resample_native_to_output_grid(
     output_rule = pd.to_timedelta(output_cadence_seconds, unit="s")
 
     work = _align_frame_to_rule(frame, native_cadence_seconds)
+    observed_for_coverage = work.copy()
     zero_reference = None
     if zero_reference_frame is not None:
         zero_reference = _align_frame_to_rule(
@@ -2255,22 +2377,16 @@ def resample_native_to_output_grid(
     else:
         cleaning_text = "vector cleaning disabled"
 
+    rejected = None
     if output_cadence_seconds > native_cadence_seconds * 1.05:
-        # Average every populated slower-output bin. Selecting only samples at
-        # the exact output timestamp made phase-offset native series (common in
-        # IMAGE and custom feeds) look as though they had regular gaps even when
-        # their high-rate input was continuous.
-        work = work.resample(
-            output_rule,
-            origin=filter_time[0],
-            label="left",
-            closed="left",
-        ).mean()
-        work.index = work.index.round(output_rule)
-        work = work.groupby(level=0).mean().sort_index()
+        work = centred_boxcar_average(
+            work, native_cadence_seconds, output_cadence_seconds,
+            averaging_min_coverage, coverage_frame=observed_for_coverage,
+        )
         cadence_text = (
             f"native {native_cadence_seconds:g}-second samples averaged into "
-            f"populated common {output_cadence_seconds:g}-second bins"
+            f"centred UTC {output_cadence_seconds:g}-second bins "
+            f"with {averaging_min_coverage:.0%} minimum coverage"
         )
     elif output_cadence_seconds < native_cadence_seconds * 0.95:
         cadence_text = (
@@ -2293,6 +2409,11 @@ def resample_native_to_output_grid(
         native_on_filter,
         max_gap_samples=max_gap_samples,
     )
+    if output_cadence_seconds > native_cadence_seconds * 1.05:
+        # A rejected averaging window is missing data, not a short gap to fill.
+        rejected = ~np.isfinite(native_on_filter)
+        cleaned_filter[rejected] = np.nan
+        quality_filter[rejected] = QUALITY_MISSING
     if despike:
         post_frame, post_report = clean_magnetometer_spikes(
             pd.DataFrame(cleaned_filter, index=filter_time, columns=("N", "E", "Z")),
@@ -2318,6 +2439,10 @@ def resample_native_to_output_grid(
         repaired_positions = repaired_positions[repaired_positions >= 0]
         if repaired_positions.size:
             quality_filter[repaired_positions, :] = QUALITY_INTERPOLATED
+
+    if rejected is not None:
+        cleaned_filter[rejected] = np.nan
+        quality_filter[rejected] = QUALITY_MISSING
 
     target_positions = filter_time.get_indexer(target_time)
     if np.any(target_positions < 0):
@@ -2614,6 +2739,7 @@ def prepare_station(
     max_despike_duration_seconds: float,
     zero_dropout_threshold_nt: float,
     zero_dropout_check: bool,
+    averaging_min_coverage: float = DEFAULT_AVERAGING_MIN_COVERAGE,
 ) -> LoadedStation:
     """Prepare one station for native or common-cadence output."""
     active_frame, source_columns, mapping, coordinate_system = extract_station_frame(
@@ -2727,6 +2853,7 @@ def prepare_station(
             zero_dropout_threshold_nt=zero_dropout_threshold_nt,
             zero_dropout_check=zero_dropout_check,
             zero_reference_frame=zero_reference_frame,
+            averaging_min_coverage=averaging_min_coverage,
         )
     )
 
@@ -3020,6 +3147,7 @@ def write_netcdf(
     zero_dropout_threshold_nt: float,
     zero_dropout_check: bool,
     quiet_baseline_rolling_window: str,
+    averaging_min_coverage: float = DEFAULT_AVERAGING_MIN_COVERAGE,
 ) -> None:
     if not stations:
         raise ValueError("No accepted stations to write")
@@ -3113,6 +3241,11 @@ def write_netcdf(
             for canonical, aliases in CARISMA_CODE_ALIASES.items() if aliases
         )
         ds.interval_start_utc = start.isoformat()
+        ds.averaging_convention = (
+            "centred non-overlapping boxcar; UTC epoch aligned; "
+            "interval [timestamp - half cadence, timestamp + half cadence)"
+        )
+        ds.averaging_min_valid_coverage = float(averaging_min_coverage)
         ds.interval_end_utc = end.isoformat()
         ds.quiet_interval_start_utc = quiet_start.isoformat() if quiet_start is not None else ""
         ds.quiet_interval_end_utc = quiet_end.isoformat() if quiet_end is not None else ""
@@ -3509,6 +3642,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--min-quiet-samples", type=int, default=60)
     parser.add_argument(
+        "--averaging-min-coverage", type=float,
+        default=DEFAULT_AVERAGING_MIN_COVERAGE,
+    )
+    parser.add_argument(
         "--quiet-baseline-rolling-window",
         default=DEFAULT_QUIET_BASELINE_ROLLING_WINDOW,
     )
@@ -3668,6 +3805,8 @@ def validate_arguments(
         raise ValueError("Map DPI must be positive")
     if not (0.0 <= args.min_coverage <= 1.0):
         raise ValueError("--min-coverage must be between 0 and 1")
+    if not (0.0 < args.averaging_min_coverage <= 1.0):
+        raise ValueError("--averaging-min-coverage must be in (0, 1]")
     if args.filter_order <= 0:
         raise ValueError("--filter-order must be positive")
     if args.filter_padding_seconds < 0:
@@ -3718,7 +3857,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         pd.to_timedelta(args.despike_rolling_window)
         if args.despike else pd.Timedelta(0)
     )
-    active_window = DataWindow("active", filter_start, filter_end)
+    target_seconds = {"1min": 60.0, "10s": 10.0, "1s": 1.0,
+                      "2hz": 0.5}.get(cadence_mode, 0.0)
+    half_window = pd.to_timedelta(target_seconds / 2, unit="s")
+    active_window = DataWindow(
+        "active", filter_start - half_window, filter_end + half_window
+    )
     download_windows: list[DataWindow] = [active_window]
     quiet_window: Optional[DataWindow] = None
     if baseline_method == "quiet":
@@ -3773,24 +3917,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for station in selected if is_carisma_station(station)
     })
     carisma_prefetch_counts = {"cached": 0, "downloaded": 0, "missing": 0, "error": 0}
-    if selected_carisma_codes:
-        print(
-            f"Prefetching {len(selected_carisma_codes)} CARISMA station file set(s) "
-            f"with {args.carisma_download_workers} worker(s)..."
-        )
+    prefetch_executor = ThreadPoolExecutor(max_workers=1)
+    def prefetch_all_carisma() -> dict[str, int]:
+        totals = {"cached": 0, "downloaded": 0, "missing": 0, "error": 0}
         for span_day, span_ndays in daily_spans:
             counts = prefetch_carisma_files(
-                carisma,
-                codes=selected_carisma_codes,
-                day_start=span_day,
-                ndays=span_ndays,
-                force_download=force_download,
+                carisma, codes=selected_carisma_codes, day_start=span_day,
+                ndays=span_ndays, force_download=force_download,
                 download_missing=download_missing,
                 workers=args.carisma_download_workers,
                 timeout_seconds=args.carisma_request_timeout_seconds,
+                progress_callback=lambda done, total, status, detail: print(
+                    f"CARISMA files {done}/{total}: {status}: {detail}", flush=True
+                ),
             )
             for key, value in counts.items():
-                carisma_prefetch_counts[key] += value
+                totals[key] += value
+        return totals
+    prefetch_future = None
+    if selected_carisma_codes:
+        print(
+            f"Prefetching {len(selected_carisma_codes)} CARISMA station file set(s) "
+            f"with {args.carisma_download_workers} worker(s)...", flush=True
+        )
+        prefetch_future = prefetch_executor.submit(prefetch_all_carisma)
 
     print("GMAG variable-cadence NetCDF builder")
     print("------------------------------------")
@@ -3821,14 +3971,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"CARISMA:         {sum(is_carisma_station(s) for s in selected)} selected; "
         f"{carisma_supplement_count} canonical row(s) added"
     )
-    if selected_carisma_codes:
-        print(
-            "CARISMA files:   "
-            f"cached={carisma_prefetch_counts['cached']}, "
-            f"downloaded={carisma_prefetch_counts['downloaded']}, "
-            f"missing={carisma_prefetch_counts['missing']}, "
-            f"errors={carisma_prefetch_counts['error']}"
-        )
     print(
         f"MagStar:         {sum(is_magstar_station(s) for s in selected)} selected; "
         f"{magstar_supplement_count} station row(s) added"
@@ -3842,9 +3984,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     attempts: list[StationAttempt] = []
     selected_codes = {station.code.upper() for station in selected}
 
-    for number, station_info in enumerate(selected, start=1):
+    # Process other arrays while the slower CARISMA file requests run.
+    processing_order = sorted(selected, key=is_carisma_station)
+    for number, station_info in enumerate(processing_order, start=1):
+        if is_carisma_station(station_info) and prefetch_future is not None:
+            try:
+                carisma_prefetch_counts = prefetch_future.result()
+            except Exception as exc:
+                print(f"CARISMA prefetch failed: {exc}", flush=True)
+            prefetch_future = None
         prefix = (
-            f"[{number:3d}/{len(selected):3d}] {station_info.code:5s} "
+            f"[{number:3d}/{len(processing_order):3d}] {station_info.code:5s} "
             f"{station_info.glat:7.2f} {station_info.glon:8.2f}"
         )
         loaded: Optional[LoadedStation] = None
@@ -3915,6 +4065,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     max_despike_duration_seconds=args.max_despike_duration_seconds,
                     zero_dropout_threshold_nt=args.zero_dropout_threshold_nt,
                     zero_dropout_check=not args.no_zero_dropout_check,
+                    averaging_min_coverage=args.averaging_min_coverage,
                 )
                 output_info = candidate.output_station
                 loaded.code = output_info.code
@@ -3933,7 +4084,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 loaded_from = candidate
                 break
             except Exception as exc:
-                candidate_errors.append(f"{candidate.loader}:{load_info.code}: {exc}")
+                detail = str(exc)
+                lower = detail.lower()
+                if "cadence" in lower or "resolution" in lower:
+                    category = "cadence determination failure"
+                elif isinstance(exc, FileNotFoundError) or any(
+                    token in lower for token in ("no samples", "no data", "not available", "http 404")
+                ):
+                    category = "unavailable data"
+                elif any(token in lower for token in (
+                    "coverage", "flag", "invalid", "no complete", "components"
+                )):
+                    category = "invalid or flagged data"
+                else:
+                    category = "download or load failure"
+                candidate_errors.append(
+                    f"{category}: {candidate.loader}:{load_info.code}: {detail}"
+                )
                 if args.debug:
                     traceback.print_exc()
 
@@ -3986,6 +4153,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"subtracted N/E/Z={loaded.subtracted_baseline.tolist()}"
         )
 
+    prefetch_executor.shutdown(wait=True)
+    if selected_carisma_codes:
+        print(
+            "CARISMA files:   "
+            f"cached={carisma_prefetch_counts['cached']}, "
+            f"downloaded={carisma_prefetch_counts['downloaded']}, "
+            f"missing={carisma_prefetch_counts['missing']}, "
+            f"errors={carisma_prefetch_counts['error']}", flush=True
+        )
+
     if not accepted:
         report_path = write_report(args.output, attempts)
         raise RuntimeError(
@@ -4022,6 +4199,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         zero_dropout_threshold_nt=args.zero_dropout_threshold_nt,
         zero_dropout_check=not args.no_zero_dropout_check,
         quiet_baseline_rolling_window=args.quiet_baseline_rolling_window,
+        averaging_min_coverage=args.averaging_min_coverage,
     )
     report_path = write_report(args.output, attempts)
     map_path: Optional[Path] = None
