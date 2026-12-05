@@ -14,6 +14,8 @@ $venvPython = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
 if ($LASTEXITCODE -ne 0) { throw 'Could not upgrade pip.' }
 & $venvPython -m pip install -r requirements-build.txt
 if ($LASTEXITCODE -ne 0) { throw 'Could not install build dependencies.' }
+& $venvPython windows_map_data.py
+if ($LASTEXITCODE -ne 0) { throw 'Could not prepare offline map data.' }
 & $venvPython -m PyInstaller --noconfirm --clean ExploreMag.spec
 if ($LASTEXITCODE -ne 0) { throw 'ExploreMag build failed.' }
 

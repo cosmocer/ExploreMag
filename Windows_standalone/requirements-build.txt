@@ -10,3 +10,4 @@ cdflib>=1.0.4
 requests
 wget
 pyinstaller>=6.16,<7
+aacgmv2==2.6.3
