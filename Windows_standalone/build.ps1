@@ -12,6 +12,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not create a Python virtual environment.
 $venvPython = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
 & $venvPython -c "import platform, struct, sys; assert sys.platform == 'win32' and sys.version_info[:2] == (3, 11) and struct.calcsize('P') == 8 and platform.machine().upper() in ('AMD64', 'X86_64'), 'Use Windows x64 CPython 3.11 (not ARM64 or 32-bit Python).'"
 if ($LASTEXITCODE -ne 0) { throw 'Unsupported build interpreter.' }
+& $venvPython prepare_sources.py
+if ($LASTEXITCODE -ne 0) { throw 'Incomplete Windows application sources.' }
 & $venvPython -m pip install -r requirements-build.txt
 if ($LASTEXITCODE -ne 0) { throw 'Could not install build dependencies.' }
 & $venvPython -m pip check
@@ -28,6 +30,8 @@ $app = Join-Path $PSScriptRoot 'dist\ExploreMag\ExploreMag.exe'
 if ($LASTEXITCODE -ne 0) { throw 'ExploreMag packaged self-test failed.' }
 & $app --gmag-worker --help | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'ExploreMag GMAG worker self-test failed.' }
+& $app --help | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'ExploreMag Windows GUI import check failed.' }
 
 $zip = Join-Path $PSScriptRoot 'dist\ExploreMag-Windows.zip'
 if (Test-Path $zip) { Remove-Item $zip }

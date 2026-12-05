@@ -1,16 +1,26 @@
 # Build on Windows with: pyinstaller --noconfirm ExploreMag.spec
 from pathlib import Path
+import runpy
 
 from PyInstaller.utils.hooks import collect_data_files, copy_metadata
 
 standalone = Path(SPECPATH).resolve()
 project = standalone.parent
 vendor = standalone / "vendor"
+# Always rebuild the source snapshot, even when invoking the spec directly.
+packaging = runpy.run_path(str(standalone / "prepare_sources.py"))
+sources = packaging["stage_sources"](standalone)
+local_modules = list(packaging["LOCAL_MODULES"])
+gmag_modules = [
+    ".".join(path.relative_to(vendor).with_suffix("").parts).removesuffix(".__init__")
+    for path in (vendor / "gmag").rglob("*.py")
+]
 map_data = standalone / "build" / "cartopy-data"
 if not map_data.is_dir():
     raise SystemExit("Run windows_map_data.py before building ExploreMag.")
 
 datas = [
+    (str(sources / "supermag_acknowledgement.txt"), "."),
     (str(project / "20250712-supermag-stations.txt"), "."),
     (str(project / "LICENSE"), "licenses"),
     (str(vendor / "gmag" / "Stations"), "gmag/Stations"),
@@ -27,22 +37,25 @@ datas += collect_data_files(
 datas += copy_metadata("aacgmv2")
 
 a = Analysis(
-    [str(standalone / "launcher.py")],
-    pathex=[str(vendor), str(project)],
+    [str(sources / "launcher.py")],
+    pathex=[str(sources), str(vendor)],
     binaries=[],
     datas=datas,
-    hiddenimports=[
-        "gmag.arrays.themis",
-        "gmag.arrays.carisma",
-        "gmag.arrays.image",
-        "gmag.arrays.canopus",
-    ],
+    hiddenimports=local_modules + gmag_modules,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[str(standalone / "cartopy_runtime_hook.py")],
     excludes=[],
     noarchive=False,
 )
+# Missing local imports otherwise only produce warnings and a broken executable.
+collected = {name: path for name, path, _ in a.pure}
+for name in local_modules + gmag_modules:
+    if name not in collected:
+        raise SystemExit(f"Required local module was not bundled: {name}")
+    expected_root = vendor if name.startswith("gmag") and name not in local_modules else sources
+    if not Path(collected[name]).resolve().is_relative_to(expected_root):
+        raise SystemExit(f"Local module resolved outside staged sources/vendor: {name}")
 pyz = PYZ(a.pure)
 exe = EXE(
     pyz,

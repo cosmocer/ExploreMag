@@ -27,6 +27,27 @@ if sys.argv[1:] == ["--self-test"]:
     from netCDF4 import Dataset
     from ppigrf import igrf
     from windows_map_data import verify_map_data
+    # Cover the GUI branch as well as the scientific/worker branch. Imports
+    # must work from the package without opening a window or using the checkout.
+    import exploremag_startup
+    import windows_gui
+    import windows_layout
+    import windows_display
+    import windows_downloads
+    import windows_figures
+    import mag_analyzer
+    import gmag_download_and_clean
+    import gmag.efield
+    from gmag.arrays import themis, carisma, image, canopus
+
+    assert exploremag_startup.parse_gui_arguments([]).data_file is None
+    assert exploremag_startup._acknowledgement_text() == ExploreMag.viewer.SUPERMAG_ACKNOWLEDGEMENT_TEXT
+    for module in (
+        exploremag_startup, windows_gui, windows_layout, windows_display,
+        windows_downloads, windows_figures, mag_analyzer, gmag_download_and_clean,
+        gmag.efield, themis, carisma, image, canopus,
+    ):
+        assert Path(module.__file__).resolve().is_relative_to(ExploreMag._RESOURCE_ROOT)
 
     assert str(gmag.__file__).startswith(str(ExploreMag._RESOURCE_ROOT))
     assert ExploreMag._RESOURCE_ROOT.joinpath(

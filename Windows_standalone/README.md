@@ -6,7 +6,7 @@ are needed. Python is required only on the build computer. Recipients run the
 unzipped application without installing Python or Python dependencies.
 
 Build from the complete repository checkout. Keep `ExploreMag.py`,
-`mag_viewer.py`, `gmag_download_and_clean.py`, the station catalogue, and
+`mag_viewer.py`, `mag_analyzer.py`, `gmag_download_and_clean.py`, the station catalogue, and
 `Windows_standalone` together. The existing PyInstaller spec, launcher,
 vendored GMAG, and `dist/ExploreMag/_internal` layout are retained.
 
@@ -29,8 +29,9 @@ vendored GMAG, and `dist/ExploreMag/_internal` layout are retained.
 For a clean rebuild, rename any existing `.venv` directory first. The script
 creates `.venv`, checks the interpreter, installs the pinned, hash-verified
 requirements, runs `pip check` and a native AACGM conversion, prepares offline
-map data, and invokes the existing PyInstaller spec. It then runs the packaged
-`--self-test` and `--gmag-worker --help` checks before creating
+map data, and invokes the PyInstaller spec. Before dependency installation it
+also checks and stages the local application sources. It then runs the packaged
+`--self-test`, `--gmag-worker --help`, and GUI `--help` checks before creating
 `dist\ExploreMag-Windows.zip`. Activation of the virtual environment is optional.
 Do not run an unpinned `pip install --upgrade` before building.
 
@@ -65,16 +66,63 @@ or VM with no Python, compilers, or development environment installed:
 ```powershell
 .\ExploreMag\ExploreMag.exe --self-test
 .\ExploreMag\ExploreMag.exe --gmag-worker --help
+.\ExploreMag\ExploreMag.exe --help
 .\ExploreMag\ExploreMag.exe
 ```
 
-Both checks must exit successfully. Also open a local data file, view a map with
+All checks must exit successfully. Also open a local data file, view a map with
 MLT meridians, and exercise a GMAG download. The existing packaged self-test
 checks AACGM meridians, offline maps, IGRF, NetCDF/CDF, and station resources.
+It also imports all Windows GUI helpers and vendored download providers, checks
+their bundled locations, and verifies the startup acknowledgement text.
 PyInstaller bundles the Python runtime and required extension libraries; this
 clean-machine check is the final verification that no external runtime install
 is needed. Windows executables and these runtime checks cannot be produced or
 executed by this Linux preparation alone.
+
+## Local source packaging and startup crash
+
+The startup crash reporting `No module named 'exploremag_startup'` came from
+`windows_gui.py` importing a helper that was absent from the repository. Adding
+a hidden import cannot bundle an absent source file. The previous self-test
+covered the scientific code but never imported the Windows GUI. There was also
+no source staging/audit step; the spec searched the project and vendor paths.
+
+`exploremag_startup.py` now supplies the lightweight argument parser and modal
+acknowledgement used before the background scientific imports. It preserves the
+existing viewer's acknowledgement and the Windows dialog placement callback.
+The existing Windows loading, layout, download, figure, and display code is
+unchanged.
+
+`prepare_sources.py` defines the required local module manifest, checks all
+nested local imports, and recreates `build/sources` from the checkout. The spec
+also invokes it directly so manual PyInstaller builds cannot use stale staged
+files. The stage includes all seven Windows/startup helpers and four shared
+application modules plus the launcher. It extracts the exact acknowledgement
+text from `mag_viewer.py` using the standard library, without importing the
+scientific stack or editing any shared/Linux source.
+
+PyInstaller analyzes the staged launcher with explicit staged-source and vendor
+search paths. Every manifest module and every vendored GMAG Python module is
+included as a hidden import. After analysis the spec rejects absent modules or
+modules resolved outside the expected directories. Python sources are bundled
+as modules, and the acknowledgement is bundled as a data resource. Existing
+scientific hooks, map data, coefficients, station data, and metadata collection
+remain in place. Basemap remains an optional fallback; Cartopy is required and
+checked by the scientific self-test.
+
+Run the platform-independent packaging checks on Linux or Windows:
+
+```bash
+python3 -m unittest -v test_packaging
+python3 prepare_sources.py
+```
+
+The tests use a temporary source-only checkout, check missing/stale sources,
+verify lightweight startup parsing and text, and exercise the spec configuration
+with a simulated Analysis result. They do not replace native PyInstaller
+analysis or Windows runtime validation. The pinned wheel-only requirements and
+bundled AACGM/wget wheels are unchanged; no compiler dependency was added.
 
 ## Why a clean build started requesting a compiler
 
