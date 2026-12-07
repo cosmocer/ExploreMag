@@ -42,7 +42,10 @@ def show_rules_of_the_road(root, *, place_dialog=None):
     dialog.title("ATTENTION! RULES OF THE ROAD")
     dialog.geometry("780x620")
     dialog.minsize(560, 400)
-    dialog.transient(root)
+    # Tk keeps a transient of a hidden window withdrawn, and the Windows
+    # launcher asks for this acknowledgement before it shows its main window.
+    if root.winfo_viewable():
+        dialog.transient(root)
     dialog.protocol("WM_DELETE_WINDOW", lambda: None)  # force use of OK button
 
     dialog.columnconfigure(0, weight=1)

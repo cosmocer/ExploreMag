@@ -1,5 +1,6 @@
 """Linux-safe packaging regression checks: python3 -m unittest -v test_packaging."""
 
+import ast
 from pathlib import Path
 import runpy
 import shutil
@@ -94,6 +95,63 @@ class PackagingTests(unittest.TestCase):
             ttk.Button.assert_called_once_with(
                 ttk.Frame.return_value, text="OK", command=dialog.destroy, width=12
             )
+
+    def test_acknowledgement_appears_while_the_main_window_is_hidden(self):
+        # The launcher withdraws its root before asking for the acknowledgement.
+        # A dialog that never becomes visible leaves the application waiting
+        # for it forever with no window on screen.
+        import tkinter as tk
+        import exploremag_startup as startup
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(f"Tk needs a display: {error}")
+        root.withdraw()
+        visible = []
+
+        def acknowledge():
+            dialog = next(child for child in root.winfo_children() if isinstance(child, tk.Toplevel))
+            visible.append(bool(dialog.winfo_viewable()))
+            dialog.destroy()
+
+        root.after(1500, acknowledge)
+        try:
+            startup.show_rules_of_the_road(root)
+        except tk.TclError:
+            pass  # Destroyed above while it was still waiting to become visible.
+        finally:
+            root.destroy()
+        self.assertEqual(visible, [True])
+
+    def test_windows_overrides_match_the_shared_application(self):
+        # A method on the Windows subclass that the shared application never
+        # defines and the Windows code never calls is a hook nobody invokes
+        # (the startup crash caused by _create_root/_interface_parent).
+        def methods(tree, class_names=None):
+            return {
+                item.name
+                for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
+                and (class_names is None or node.name in class_names)
+                for item in node.body if isinstance(item, ast.FunctionDef)
+            }
+
+        def parse(path):
+            return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
+        shared = set()
+        for name in prepare_sources.PROJECT_MODULES:
+            shared |= methods(parse(HERE.parent / f"{name}.py"))
+        windows = [parse(HERE / f"{name}.py") for name in prepare_sources.STANDALONE_MODULES]
+        called = {
+            node.attr for tree in windows for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute)
+        }
+        defined = set()
+        for tree in windows:
+            defined |= methods(tree, {"WindowsAnalyzer", "WindowsDownloads"})
+        self.assertTrue({"_build_interface", "search_substorm_list"} <= defined)
+        self.assertEqual(sorted(defined - shared - called), [])
 
     def run_spec(self, *, omit=None, wrong_origin=None):
         # Exercise the real spec wiring without PyInstaller or native extensions.

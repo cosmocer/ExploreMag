@@ -111,8 +111,17 @@ def launch(argv):
             )
 
         class WindowsAnalyzer(WindowsDownloads, analyzer):
-            def _create_root(self):
-                return root
+            def __init__(self, initial_file=None):
+                # The shared viewer always constructs its own tk.Tk(). A second
+                # interpreter would orphan the launcher's window, fonts and
+                # canvases, so hand it the existing root for that one call.
+                tkinter_module = ExploreMag.viewer.tk
+                create_root = tkinter_module.Tk
+                tkinter_module.Tk = lambda *args, **kwargs: root
+                try:
+                    super().__init__(initial_file=initial_file)
+                finally:
+                    tkinter_module.Tk = create_root
 
             def _show_rules_of_the_road(self):
                 # The launcher already obtained the acknowledgement for this run.
@@ -120,13 +129,18 @@ def launch(argv):
 
             MLT_LINE_COLORS = {0: "blue", 6: "orange", 12: "red", 18: "purple"}
 
-            def _interface_parent(self):
-                return self._layout.content
-
             def _build_interface(self):
-                self._layout = UnifiedLayout(self.root)
+                window = self.root
+                self._layout = UnifiedLayout(window)
                 self._layout.pack(fill="both", expand=True)
-                super()._build_interface()
+                # The shared builders grid the query frame and the main pane
+                # directly on self.root, which cannot share the window with the
+                # packed scrolling layout. Point them at its content frame.
+                self.root = self._layout.content
+                try:
+                    super()._build_interface()
+                finally:
+                    self.root = window
                 content = self._layout.content
                 query = self._find_label_frame(content, "Ground-level magnetic field data download query")
                 pane = next(child for child in content.winfo_children()

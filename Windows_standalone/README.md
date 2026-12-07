@@ -124,6 +124,46 @@ with a simulated Analysis result. They do not replace native PyInstaller
 analysis or Windows runtime validation. The pinned wheel-only requirements and
 bundled AACGM/wget wheels are unchanged; no compiler dependency was added.
 
+## Windows launch and download fixes
+
+These were found by building and running the package on Windows 11. All of
+them are confined to `Windows_standalone`; the shared application modules are
+unchanged.
+
+- **No window after starting the executable.** The launcher hides its root
+  window while it asks for the Rules-of-the-Road acknowledgement, and the
+  dialog was made a transient of that hidden window. Tk keeps such a dialog
+  withdrawn, so the application waited forever for a dialog that was never
+  shown. `exploremag_startup.py` now makes the dialog transient only when its
+  parent is visible.
+- **Crash while building the main window.** `windows_gui.py` overrode two
+  hooks (`_create_root`, `_interface_parent`) that the shared viewer never
+  calls. The viewer therefore created a second Tk root and mixed `grid` with
+  the packed scrolling layout. The Windows subclass now hands the launcher's
+  root to the shared constructor and points the shared builders at the
+  scrolling content frame.
+- **GMAG downloads rejected almost every station.** With pandas 3 the shared
+  downloader fails with `assignment destination is read-only` for each station
+  whose samples are averaged to the output cadence (for example 2 Hz data at
+  1 s), and the vendored IMAGE reader uses `read_csv` arguments that pandas 3
+  removed. `requirements-build.txt` pins pandas 2.3.3 (with `pytz`, which it
+  requires) instead. Do not move to pandas 3 without changing the shared
+  downloader.
+
+`--self-test` now also runs the downloader's averaging step with the bundled
+libraries, and `test_packaging` checks that the acknowledgement becomes visible
+on a hidden parent and that every Windows override matches a shared method.
+
+The launcher can also be run from the checkout, which is the quickest way to
+reproduce a problem without rebuilding:
+
+```powershell
+.\.venv\Scripts\python.exe launcher.py
+```
+
+Keep the extracted `ExploreMag` folder somewhere writable: the application
+writes a copy of each GMAG station report beside `ExploreMag.exe`.
+
 ## Why a clean build started requesting a compiler
 
 The initial Windows packaging commit `cf6fc73` did not list AACGM. Commit

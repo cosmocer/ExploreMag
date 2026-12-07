@@ -3,6 +3,17 @@
 import os
 import sys
 
+if not getattr(sys, "frozen", False):
+    # Source runs: the shared application modules live one level up and GMAG
+    # is vendored beside this file. PYTHONPATH carries both to the GMAG worker,
+    # which the application starts as a separate interpreter.
+    _here = os.path.dirname(os.path.abspath(__file__))
+    _source_paths = [os.path.join(_here, "vendor"), os.path.dirname(_here)]
+    sys.path[1:1] = [path for path in _source_paths if path not in sys.path]
+    os.environ["PYTHONPATH"] = os.pathsep.join(
+        _source_paths + [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+    )
+
 # Limit OpenBLAS startup allocations before NumPy or SciPy is imported.
 if sys.platform == "win32":
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
@@ -90,6 +101,26 @@ if sys.argv[1:] == ["--self-test"]:
         finally:
             cdf.close()
         np.testing.assert_array_equal(CDF(cdf_path).varget("field"), [1, 2, 3])
+    # The downloader averages faster native samples onto the output grid. A
+    # pandas release that hands back read-only arrays there (3.x) rejects
+    # every such station, so exercise that path with the bundled libraries.
+    import pandas as pd
+
+    native = pd.date_range("2024-05-12", periods=240, freq="500ms", tz="UTC")
+    grid = pd.date_range("2024-05-12", periods=120, freq="1s", tz="UTC")
+    averaged = gmag_download_and_clean.resample_native_to_output_grid(
+        pd.DataFrame(np.ones((240, 3)), index=native, columns=("N", "E", "Z")),
+        grid, grid, native_cadence_seconds=0.5, output_cadence_seconds=1.0,
+        max_gap_seconds=gmag_download_and_clean.DEFAULT_SHORT_GAP_SECONDS,
+        despike=True,
+        despike_rolling_window=gmag_download_and_clean.DEFAULT_DESPIKE_ROLLING_WINDOW,
+        despike_mad_threshold=gmag_download_and_clean.DEFAULT_DESPIKE_MAD_THRESHOLD,
+        despike_min_abs_deviation_nt=gmag_download_and_clean.DEFAULT_DESPIKE_MIN_ABS_DEVIATION_NT,
+        max_despike_duration_seconds=gmag_download_and_clean.DEFAULT_MAX_DESPIKE_DURATION_SECONDS,
+        zero_dropout_threshold_nt=gmag_download_and_clean.DEFAULT_ZERO_DROPOUT_THRESHOLD_NT,
+        zero_dropout_check=True,
+    )[1]
+    assert np.isfinite(averaged[1:-1]).all()
     print("ExploreMag packaged scientific dependencies, station catalogues and offline map data verified")
 elif sys.argv[1:2] == ["--gmag-worker"]:
     if sys.platform == "win32" and not {"-h", "--help"}.intersection(sys.argv[2:]):
