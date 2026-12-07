@@ -44,7 +44,7 @@ The current program is `ExploreMag.py`. Keep it in the same directory as:
 
 ## Installation
 
-[**Download ExploreMag for Windows (.zip)**](https://github.com/cosmocer/ExploreMag/releases/download/windows-2026-12-05/ExploreMag-Windows.zip)
+[**Download ExploreMag for Windows (.zip)**](https://github.com/cosmocer/ExploreMag/releases/download/windows-2026-12-06/ExploreMag.zip)
 
 Extract the entire ZIP and run `ExploreMag.exe` from the extracted folder.
 The release ZIP is a packaged build; source changes require a new Windows
